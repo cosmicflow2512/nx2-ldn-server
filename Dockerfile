@@ -17,7 +17,8 @@ COPY app/ /app/
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
-ENV MODE=list \
+ENV MODE=check \
+    CHECK_HOLD=5 \
     IFACE=auto \
     CHANNEL=1 \
     LDN_MODE=ap \

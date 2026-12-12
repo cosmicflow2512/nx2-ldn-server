@@ -31,21 +31,31 @@ The upstream files in `app/` are unchanged; see `app/UPSTREAM_SHA256`, which was
 
 ## Modes (`MODE`)
 
-| MODE       | What it does                                                                          | Wi-Fi |
-|------------|---------------------------------------------------------------------------------------|-------|
-| `list`     | Lists Wi-Fi adapters with their AP / MON / CTRL support                                | yes   |
-| `selftest` | Offline test: key extraction, Switch 2 firmware SHA-256, DeliveryInfo, LDN crypto, LCS+nim E2E | no    |
-| `serve`    | Starts the LDN server (`PCUpdater`)                                                    | yes   |
-| `shell`    | Opens a bash shell for debugging                                                       | –     |
+| MODE       | What it does                                                                                     | Contacts Switch 2 |
+|------------|--------------------------------------------------------------------------------------------------|-------------------|
+| `check`    | **Default.** Full pre-flight check, see below. Writes `/data/preflight_report.txt`              | no                |
+| `serve`    | Starts the LDN server (`PCUpdater`)                                                              | yes               |
+| `list`     | Lists Wi-Fi adapters only                                                                        | no                |
+| `selftest` | Runs only the upstream offline self-test (keys, catalog, crypto, LCS+nim E2E on localhost)       | no                |
+| `shell`    | Opens a bash shell for debugging                                                                 | no                |
 
-Run the modes in order: `list` → `selftest` → `serve`.
+### What `MODE=check` tests
+
+1. **Environment:** root; `iw`/`ip` present; `cryptography` (AES-ECB/CTR, AES-CCM); `/proc/sys` writable (privileged); AF_PACKET raw socket; host network; `cfg80211`/`mac80211`; the nl80211 Generic Netlink family; `/dev/net/tun` plus creating a TAP device.
+2. **Adapter:** interface present; driver and USB ID, compared against the drivers confirmed in the thread; AP mode, monitor mode, `CONTROL_PORT_OVER_NL80211`, and the AP + monitor interface combination; the LDN channel is usable (no `disabled`/`no IR`/`radar`); regulatory domain; rfkill; whether the stick is already connected to a Wi-Fi network or holds an IP address (meaning the host is using it); leftover `ldn_mon`/`ldn-tap` interfaces from an earlier run.
+3. **Ports:** TCP 55555/55556 are free.
+4. **Files:** extracts the secrets from `prod.keys` + NX1_FW; checks the SHA-256 of every Switch 2 firmware file; checks the SystemUpdate meta and `has_exfat`; reports whether the package is Variation 11 or 12 (`0x040000000000084e` present or not).
+5. **Live LDN AP**, using the upstream `LdnAccessPoint` class: SET_INTERFACE AP, START_AP with CONTROL_PORT_OVER_NL80211, CCMP key, frame registration, monitor VIF next to the AP, sending LDN advertisement Action frames for `CHECK_HOLD` seconds, then teardown back to `managed`. Runs once in `ap` mode and once in `ap-tap` mode. If the keys are present it uses the real secrets, otherwise random ones. The SSID is random and hidden. The Switch 2 does not need to be switched on.
+6. If everything passes and all files are present, the upstream `--self-test` runs as well.
+
+The container exits with exit code 0 only when nothing ended in FAIL.
 
 ## Without the template
 
 ```bash
 docker run --rm -it --name nx2-ldn-server --net=host --privileged \
   -v /mnt/user/appdata/nx2-ldn-server:/data \
-  -e MODE=list ghcr.io/cosmicflow2512/nx2-ldn-server:latest
+  -e MODE=check ghcr.io/cosmicflow2512/nx2-ldn-server:latest
 ```
 
 ## Switch 2 side

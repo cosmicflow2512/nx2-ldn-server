@@ -74,11 +74,30 @@ build_args() {
 check_env
 
 case "${MODE}" in
+    check)
+        log "MODE=check -> kompletter Vorab-Test (Umgebung, Treiber, Stick, Kanal, Ports, Dateien, LDN-AP live). Die Switch 2 wird NICHT kontaktiert."
+        resolve_files >/dev/null 2>&1 || true
+        CHK=(--iface "$IFACE" --channel "$CHANNEL" --hold "${CHECK_HOLD:-5}" --report "$DATA/preflight_report.txt")
+        [[ -n "$PROD_KEYS" ]] && CHK+=(--prod-keys "$PROD_KEYS")
+        [[ -n "$NX1_FW" ]]    && CHK+=(--nx1-fw "$NX1_FW")
+        [[ -n "$FW_DIR" ]]    && CHK+=(--fw-dir "$FW_DIR")
+        python3 "${APP_DIR:-/app}/preflight.py" "${CHK[@]}"
+        rc=$?
+        if [[ "$rc" -eq 0 && -n "$PROD_KEYS" && -n "$NX1_FW" && -n "$FW_DIR" ]]; then
+            log "Vorab-Test OK -> zusaetzlich Upstream-Selftest (Keys, Katalog, LDN-Krypto, LCS+nim E2E lokal)"
+            python3 "$APP" --self-test --prod-keys "$PROD_KEYS" --nx1-fw "$NX1_FW" --fw-dir "$FW_DIR" --no-log-file
+            rc=$?
+            [[ "$rc" -eq 0 ]] && log "Upstream-Selftest PASS" || log "Upstream-Selftest FAIL (rc=$rc)"
+        fi
+        log "Report: $DATA/preflight_report.txt"
+        [[ "$rc" -eq 0 ]] && log "ALLES OK -> MODE=serve setzen und Container neu starten." || log "NICHT BEREIT (rc=$rc)."
+        exit "$rc"
+        ;;
     list)
         log "MODE=list -> WLAN-Adapter pruefen (AP / monitor / CONTROL_PORT_OVER_NL80211)"
         python3 "$APP" --list-ifaces
         rc=$?
-        log "Fertig (rc=$rc). Fuer den Datei-Check MODE=selftest setzen, fuer das Update MODE=serve."
+        log "Fertig (rc=$rc). Kompletter Test: MODE=check. Update: MODE=serve."
         exit "$rc"
         ;;
     selftest)
@@ -106,7 +125,7 @@ case "${MODE}" in
         exec bash
         ;;
     *)
-        log "Unbekannter MODE='${MODE}'. Erlaubt: list | selftest | serve | shell"
+        log "Unbekannter MODE='${MODE}'. Erlaubt: check | list | selftest | serve | shell"
         exit 1
         ;;
 esac
