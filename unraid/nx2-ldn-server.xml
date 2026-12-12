@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>nx2-ldn-server</Name>
+  <Repository>ghcr.io/cosmicflow2512/nx2-ldn-server:latest</Repository>
+  <Registry>https://github.com/cosmicflow2512/nx2-ldn-server/pkgs/container/nx2-ldn-server</Registry>
+  <Network>host</Network>
+  <MyIP/>
+  <Shell>bash</Shell>
+  <Privileged>true</Privileged>
+  <Support>https://github.com/cosmicflow2512/nx2-ldn-server/issues</Support>
+  <Project>https://github.com/cosmicflow2512/nx2-ldn-server</Project>
+  <Overview>NX2 Local Updater PC_SERVER (Linux Wi-Fi LDN) als Container. Aktualisiert eine Stock-Switch-2 offline per "Version mit lokalen Benutzern abgleichen" ueber einen USB-WLAN-Stick am Host (AP + monitor + CONTROL_PORT_OVER_NL80211). MODE=list prueft den Stick, MODE=selftest prueft Keys und Firmware ohne WLAN, MODE=serve startet den Server. Keine Keys/Firmware enthalten: prod.keys, NX1_FW und firmwares/NX2_23_0_1 nach /data legen.</Overview>
+  <Category>Tools:</Category>
+  <WebUI/>
+  <TemplateURL>https://raw.githubusercontent.com/cosmicflow2512/nx2-ldn-server/main/unraid/nx2-ldn-server.xml</TemplateURL>
+  <Icon/>
+  <ExtraParams>--restart=no</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires>USB-WLAN-Stick mit Treiber im Unraid-Kernel (z. B. rtw88_8822bu), der als wlanX unter /sys/class/net erscheint.</Requires>
+  <Config Name="Daten (Keys + Firmware)" Target="/data" Default="/mnt/user/appdata/nx2-ldn-server" Mode="rw" Description="prod.keys, NX1_FW/ (oder NX1_FW.zip / Firmware*.zip), firmwares/NX2_23_0_1/. Log: nx2_ldn_server.log" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/nx2-ldn-server</Config>
+  <Config Name="MODE" Target="MODE" Default="list|selftest|serve|shell" Mode="" Description="list = Stick pruefen, selftest = Keys/Firmware pruefen (kein WLAN), serve = LDN-Server starten" Type="Variable" Display="always" Required="true" Mask="false">list</Config>
+  <Config Name="IFACE" Target="IFACE" Default="auto" Mode="" Description="WLAN-Interface (auto oder z. B. wlan0)" Type="Variable" Display="always" Required="false" Mask="false">auto</Config>
+  <Config Name="CARRIER_TID" Target="CARRIER_TID" Default="" Mode="" Description="Title ID des Carrier-Spiels. Leer = Mario Kart 8 Deluxe (0x0100152000022000). Civ VII: 0x0100C3601518C000" Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="CARRIER_VER" Target="CARRIER_VER" Default="" Mode="" Description="Anzeige-Version des Carrier-Spiels, z. B. 1.0.0. Leer = 3.0.4" Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="DRY_RUN" Target="DRY_RUN" Default="0|1" Mode="" Description="1 = nach dem ersten Meta-NCA sauber stoppen (kein Flash)" Type="Variable" Display="always" Required="false" Mask="false">0</Config>
+  <Config Name="VERBOSE" Target="VERBOSE" Default="0|1" Mode="" Description="1 = Debug-Logging" Type="Variable" Display="always" Required="false" Mask="false">1</Config>
+  <Config Name="LDN_MODE" Target="LDN_MODE" Default="ap|ap-tap" Mode="" Description="ap (Standard) oder ap-tap (Fallback, wenn die Switch 2 nach AUTHORIZED haengt)" Type="Variable" Display="advanced" Required="false" Mask="false">ap</Config>
+  <Config Name="CHANNEL" Target="CHANNEL" Default="1" Mode="" Description="LDN-Kanal" Type="Variable" Display="advanced" Required="false" Mask="false">1</Config>
+  <Config Name="HAS_EXFAT" Target="HAS_EXFAT" Default="" Mode="" Description="Leer = aus Firmware ableiten. 0 oder 1 erzwingen" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="EXTRA_ARGS" Target="EXTRA_ARGS" Default="" Mode="" Description="Weitere Argumente fuer nx2_ldn_server.py, z. B. --fw-dir /data/firmwares/NX2_23_0_1 --manual" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+</Container>

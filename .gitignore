@@ -1,0 +1,7 @@
+*.keys
+NX1_FW/
+NX1_FW.zip
+Firmware*.zip
+firmwares/
+*.log
+__pycache__/
