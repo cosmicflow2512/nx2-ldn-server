@@ -38,29 +38,71 @@ resolve_files() {
         [[ -e "$f" ]] && { NX1_FW="$f"; break; }
     done
     if [[ -z "$NX1_FW" ]]; then
-        NX1_FW="$(ls -1 "$DATA"/Firmware*.zip 2>/dev/null | head -n1 || true)"
+        shopt -s nullglob nocaseglob
+        for f in "$DATA"/*switch1*firmware*.zip "$DATA"/*nx1*.zip "$DATA"/Firmware*.zip; do
+            [[ "${f,,}" == *switch2* || "${f,,}" == *nx2* ]] && continue
+            NX1_FW="$f"; break
+        done
+        shopt -u nullglob nocaseglob
     fi
 
     FW_DIR=""
-    if [[ -d "$DATA/firmwares" ]]; then
-        local candidates=()
+    find_fw_dirs() {
+        local out=()
+        [[ -d "$DATA/firmwares" ]] || { echo ""; return; }
         for d in "$DATA"/firmwares/*/; do
             [[ -d "$d" ]] || continue
-            ls "$d"*.cnmt >/dev/null 2>&1 && candidates+=("${d%/}")
+            ls "$d"*.cnmt >/dev/null 2>&1 && out+=("${d%/}")
         done
-        if [[ "${#candidates[@]}" -eq 1 ]]; then
-            FW_DIR="${candidates[0]}"
-        elif [[ "${#candidates[@]}" -gt 1 ]]; then
-            log "Mehrere Firmware-Ordner in $DATA/firmwares gefunden: ${candidates[*]}"
-            log "Setze FW_DIR per EXTRA_ARGS (--fw-dir /data/firmwares/<ordner>) oder lass nur einen Ordner liegen."
+        printf '%s\n' "${out[@]}"
+    }
+    mapfile -t candidates < <(find_fw_dirs | sed '/^$/d')
+    if [[ "${#candidates[@]}" -eq 0 ]]; then
+        local nx2zip=""
+        shopt -s nullglob nocaseglob
+        for f in "$DATA"/*switch2*firmware*.zip "$DATA"/*nx2*firmware*.zip "$DATA"/NX2*.zip; do nx2zip="$f"; break; done
+        shopt -u nullglob nocaseglob
+        if [[ -n "$nx2zip" ]]; then
+            log "Switch-2-Firmware-ZIP gefunden: $(basename "$nx2zip") -> entpacke nach $DATA/firmwares/NX2_from_zip (einmalig)"
+            python3 - "$nx2zip" "$DATA/firmwares/NX2_from_zip" <<'PY'
+import sys, zipfile, os, shutil
+src, dst = sys.argv[1], sys.argv[2]
+os.makedirs(dst, exist_ok=True)
+n = 0
+with zipfile.ZipFile(src) as zf:
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        name = os.path.basename(info.filename)
+        if not (name.endswith(".nca") or name.endswith(".cnmt")):
+            continue
+        target = os.path.join(dst, name)
+        if os.path.exists(target) and os.path.getsize(target) == info.file_size:
+            continue
+        with zf.open(info) as fi, open(target + ".part", "wb") as fo:
+            shutil.copyfileobj(fi, fo, 1 << 20)
+        os.replace(target + ".part", target)
+        n += 1
+files = os.listdir(dst)
+print(f"[entrypoint] entpackt: {n} neu | im Ordner: {sum(f.endswith('.cnmt') and not f.endswith('.cnmt.nca') for f in files)} .cnmt, "
+      f"{sum(f.endswith('.cnmt.nca') for f in files)} .cnmt.nca, {sum(f.endswith('.nca') and not f.endswith('.cnmt.nca') for f in files)} .nca")
+PY
+            mapfile -t candidates < <(find_fw_dirs | sed '/^$/d')
+            [[ "${#candidates[@]}" -eq 0 ]] && log "ZIP enthaelt keine .cnmt-Dateien -> Switch-2-Firmware unvollstaendig (erwartet 150 .cnmt + 150 .cnmt.nca + 149 .nca)"
         fi
+    fi
+    if [[ "${#candidates[@]}" -eq 1 ]]; then
+        FW_DIR="${candidates[0]}"
+    elif [[ "${#candidates[@]}" -gt 1 ]]; then
+        log "Mehrere Firmware-Ordner in $DATA/firmwares gefunden: ${candidates[*]}"
+        log "Lass nur einen Ordner liegen oder setze EXTRA_ARGS=--fw-dir /data/firmwares/<ordner>."
     fi
 
     local missing=0
     [[ -n "$PROD_KEYS" ]] || { log "FEHLT: $DATA/prod.keys"; missing=1; }
-    [[ -n "$NX1_FW" ]]    || { log "FEHLT: $DATA/NX1_FW/ (oder NX1_FW.zip / Firmware*.zip) = Switch-1-Firmware"; missing=1; }
+    [[ -n "$NX1_FW" ]]    || { log "FEHLT: Switch-1-Firmware ($DATA/NX1_FW/, NX1_FW.zip, *Switch1*Firmware*.zip oder Firmware*.zip)"; missing=1; }
     if [[ -z "$FW_DIR" && "$EXTRA_ARGS" != *"--fw-dir"* ]]; then
-        log "FEHLT: $DATA/firmwares/<NX2_23_0_1>/ mit .cnmt/.cnmt.nca/.nca = Switch-2-Firmware"
+        log "FEHLT: Switch-2-Firmware ($DATA/firmwares/<ordner>/ oder *Switch2*Firmware*.zip)"
         missing=1
     fi
     return "$missing"
@@ -76,7 +118,8 @@ check_env
 case "${MODE}" in
     check)
         log "MODE=check -> kompletter Vorab-Test (Umgebung, Treiber, Stick, Kanal, Ports, Dateien, LDN-AP live). Die Switch 2 wird NICHT kontaktiert."
-        resolve_files >/dev/null 2>&1 || true
+        resolve_files || true
+        log "Dateien: prod.keys=${PROD_KEYS:-FEHLT} | NX1=${NX1_FW:-FEHLT} | NX2=${FW_DIR:-FEHLT}"
         CHK=(--iface "$IFACE" --channel "$CHANNEL" --hold "${CHECK_HOLD:-5}" --report "$DATA/preflight_report.txt")
         [[ -n "$PROD_KEYS" ]] && CHK+=(--prod-keys "$PROD_KEYS")
         [[ -n "$NX1_FW" ]]    && CHK+=(--nx1-fw "$NX1_FW")
@@ -110,6 +153,7 @@ case "${MODE}" in
     serve)
         log "MODE=serve -> LDN-Server starten"
         resolve_files || exit 2
+        log "Dateien: prod.keys=$PROD_KEYS | NX1=$NX1_FW | NX2=$FW_DIR"
         build_args
         ARGS+=(--iface "$IFACE" --channel "$CHANNEL" --mode "$LDN_MODE")
         [[ -n "$CARRIER_TID" ]] && ARGS+=(--carrier-tid "$CARRIER_TID")

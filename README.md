@@ -23,11 +23,14 @@ The upstream files in `app/` are unchanged; see `app/UPSTREAM_SHA256`, which was
 ```
 /mnt/user/appdata/nx2-ldn-server/
 ├── prod.keys                 Switch 1 prod.keys (Lockpick_RCM_PRO / >=1.9.20)
-├── NX1_FW/                   Switch 1 firmware 17.0.0-23.5.0 (folder, or NX1_FW.zip / Firmware*.zip)
+├── NX1_FW/                   Switch 1 firmware 17.0.0-23.5.0 (folder, or NX1_FW.zip / *Switch1*Firmware*.zip / Firmware*.zip)
 ├── firmwares/
 │   └── NX2_23_0_1/           Switch 2 firmware (.cnmt + .cnmt.nca + .nca, 449 files)
 └── nx2_ldn_server.log        written by the server
 ```
+
+A zip of the Switch 2 firmware (`*Switch2*Firmware*.zip`, `NX2*.zip`) is extracted once automatically into `firmwares/NX2_from_zip/` (flattened, `.cnmt` + `.nca` only).
+A Switch 1 firmware zip is read directly; no extraction needed.
 
 ## Modes (`MODE`)
 
