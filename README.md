@@ -53,6 +53,35 @@ A Switch 1 firmware zip is read directly; no extraction needed.
 
 The container exits with exit code 0 only when nothing ended in FAIL.
 
+## Offline: network isolation (`NET_ISOLATE=1`, default)
+
+The server only hosts a local LDN network (`169.254.N.0/24`, no DHCP, no gateway, no DNS) and never connects out itself.
+With `--net=host`, though, the host kernel decides what happens to packets coming from the stick.
+On Unraid `net.ipv4.ip_forward=1` and `-P FORWARD ACCEPT` are common, so the host would route traffic from the stick into the LAN, and every host service listening on `0.0.0.0` (web UI, SMB, SSH …) would be reachable from the LDN network.
+
+With `MODE=serve` the container therefore applies firewall rules for the stick, `ldn_mon` and `ldn-tap` before the AP starts:
+
+| Chain    | Rule                                                                                      |
+|----------|-------------------------------------------------------------------------------------------|
+| `NX2_FWD` | drop everything forwarded to or from the stick: no route into the LAN or the internet     |
+| `NX2_IN`  | accept only TCP 55555/55556 (plus ICMP) from the stick, drop everything else               |
+| `NX2_OUT` | send only from TCP 55555/55556 (plus ICMP) out of the stick, drop everything else          |
+
+- The chains are hooked in at position 1 of `INPUT`/`OUTPUT`/`FORWARD` and checked after they are set.
+- If they cannot be set, the server does **not** start (fail-closed, exit code 3).
+- `docker stop` removes them again. After a hard kill they remain, which only keeps the stick blocked, and the next start cleans them up.
+- The iptables backend (`legacy` or `nft`) is picked automatically: whichever one already holds the host's rules. Override with `IPT_BACKEND=legacy|nft`.
+- `MODE=check` sets the same rules briefly, verifies them and removes them again.
+- `NET_ISOLATE=0` disables all of this.
+
+Check while the server is running (on the Unraid host):
+
+```bash
+iptables -S NX2_FWD; iptables -S NX2_IN; iptables -S FORWARD | sed -n 2p
+```
+
+On the Switch 2 side, delete all saved Wi-Fi networks and unplug the dock's LAN cable, otherwise the console can still go online on its own.
+
 ## Without the template
 
 ```bash

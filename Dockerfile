@@ -6,7 +6,7 @@ LABEL org.opencontainers.image.title="nx2-ldn-server" \
       org.opencontainers.image.licenses="GPL-2.0-only"
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends iw iproute2 \
+ && apt-get install -y --no-install-recommends iw iproute2 iptables \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -28,6 +28,8 @@ ENV MODE=check \
     DRY_RUN=0 \
     VERBOSE=0 \
     EXTRA_ARGS= \
+    NET_ISOLATE=1 \
+    IPT_BACKEND= \
     PYTHONUNBUFFERED=1
 
 VOLUME ["/data"]
