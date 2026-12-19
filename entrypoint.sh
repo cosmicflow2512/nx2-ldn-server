@@ -233,8 +233,13 @@ case "${MODE}" in
         # shellcheck disable=SC2086
         exec python3 "$APP" --self-test "${ARGS[@]}" ${EXTRA_ARGS}
         ;;
-    serve)
-        log "MODE=serve -> LDN-Server starten"
+    serve|probe)
+        if [[ "$MODE" == "probe" ]]; then
+            log "MODE=probe -> Pruefmodus: nur Metadaten, KEIN Update. Server beendet sich nach dem Ergebnis."
+            DRY_RUN=0
+        else
+            log "MODE=serve -> LDN-Server starten"
+        fi
         resolve_files || exit 2
         log "Dateien: prod.keys=$PROD_KEYS | NX1=$NX1_FW | NX2=$FW_DIR"
         SERVE_IFACE="$IFACE"
@@ -262,7 +267,8 @@ case "${MODE}" in
         fi
         # Python als Kindprozess, damit die Regeln nach dem Stop wieder entfernt werden.
         # shellcheck disable=SC2086
-        python3 -u "$(dirname "$APP")/serve_watch.py" "${ARGS[@]}" ${EXTRA_ARGS} &
+        WATCH_ARGS=("${ARGS[@]}"); [[ "$MODE" == "probe" ]] && WATCH_ARGS+=(--probe)
+        python3 -u "$(dirname "$APP")/serve_watch.py" "${WATCH_ARGS[@]}" ${EXTRA_ARGS} &
         CHILD=$!
         trap 'kill -TERM "$CHILD" 2>/dev/null' TERM INT
         wait "$CHILD"; rc=$?
@@ -276,7 +282,7 @@ case "${MODE}" in
         exec bash
         ;;
     *)
-        log "Unbekannter MODE='${MODE}'. Erlaubt: check | list | selftest | serve | shell"
+        log "Unbekannter MODE='${MODE}'. Erlaubt: check | probe | serve | list | selftest | shell"
         exit 1
         ;;
 esac

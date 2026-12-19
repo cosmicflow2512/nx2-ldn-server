@@ -37,6 +37,7 @@ A Switch 1 firmware zip is read directly; no extraction needed.
 | MODE       | What it does                                                                                     | Contacts Switch 2 |
 |------------|--------------------------------------------------------------------------------------------------|-------------------|
 | `check`    | **Default.** Full pre-flight check, see below. Writes `/data/preflight_report.txt`              | no                |
+| `probe`    | Checks whether the firmware package fits this console (Variation 11/12). Metadata only, **no update**; stops before the first firmware file | yes (metadata only) |
 | `serve`    | Starts the LDN server (`PCUpdater`)                                                              | yes               |
 | `list`     | Lists Wi-Fi adapters only                                                                        | no                |
 | `selftest` | Runs only the upstream offline self-test (keys, catalog, crypto, LCS+nim E2E on localhost)       | no                |
@@ -81,6 +82,19 @@ iptables -S NX2_FWD; iptables -S NX2_IN; iptables -S FORWARD | sed -n 2p
 ```
 
 On the Switch 2 side, delete all saved Wi-Fi networks and unplug the dock's LAN cable, otherwise the console can still go online on its own.
+
+### `MODE=probe`: check the variation without updating
+
+`probe` runs the upstream server unchanged but swaps in its own nim handler (`app/nx2_probe.py`).
+The handler answers every meta request and sends only the meta NCAs (`*.cnmt.nca`, a few KB each), so the Switch 2 can resolve its full list.
+It stops before the first real firmware file or at `UpdateProgress`, whichever comes first. Then it prints the result and shuts the server down.
+
+- `OK ... Variation 11 is enough`: you can run `MODE=serve`.
+- `META FEHLT 0x040000000000084e ... VARIATION 12`: the package does not fit this console.
+
+On the Switch 2 you go through the same steps as for a real update. Afterwards the console shows an error, which is expected in probe mode.
+Not verified: whether the console stores the meta NCAs it received in a temporary location. The upstream `--dry-run` also sends a meta NCA and is described as "no flash".
+If a later attempt fails with 2211-0525, boot into maintenance mode (hold Volume + and − while powering on) and switch the console off again.
 
 ### Missing packages during `MODE=serve`
 
