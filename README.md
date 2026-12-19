@@ -154,7 +154,10 @@ It stops before the first real firmware file or at `UpdateProgress`. Before star
 | `PROBE_SESSION_ERROR` | 13 | Protocol or session error. |
 | `PROBE_REPORT_ERROR` | 14 | The report could not be written: either `RUNNING` already fails, in which case the probe does not start at all, or the final result fails, in which case the result is only in the log. A status of `ABORTED` with exit code 0 cannot occur; it becomes 14. |
 
-Signals: if the probe/server process is killed by signal N, the container exits with 128+N (e.g. SIGKILL → 137), and the report says `ABORTED` with the same code.
+Signals: if the probe/server process is killed by signal N, the container exits with 128+N (e.g. SIGKILL → 137).
+- Killed **before** a result is stored: the report says `status: ABORTED`, `exit_code: 128+N`.
+- Killed **after** the result is stored: the result is kept (`status: FINISHED`, `result`/`exit_code` of the probe). The report additionally records `process_exit_code: 128+N` and `shutdown_clean: false`. On a clean exit it says `shutdown_clean: true`.
+- A hard stop of the whole container (SIGKILL on PID 1) prevents the EXIT trap: `RUNNING` can then remain, and the next start replaces it.
 Other exit codes: 1 general, 2 configuration (files/stick/conflicting `EXTRA_ARGS`), 3 firewall, 4 another instance is running, 5 Wi-Fi interface busy or state unclear.
 Leftover `probe_report.json.tmp-*` files from interrupted writes are removed at the next start, while the lock is held.
 The report `/data/probe_report.json` is written **atomically** (temp file plus `rename`) and belongs to exactly one run: `run_id`, `started_at`, `status`.

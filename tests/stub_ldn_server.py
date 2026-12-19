@@ -99,6 +99,8 @@ def main(argv: list[str] | None = None) -> int:
         threading.Thread(target=_client, args=(b, json.loads(scen), catalog), daemon=True).start()
         mod = sys.modules[__name__]
         mod.handle_nim_client(a, ("169.254.0.2", 50000), catalog)
+        if os.environ.get("STUB_KILL_AFTER_RESULT") == "1":   # Ergebnis steht, Prozess stirbt vor sauberem Ende
+            os.kill(os.getpid(), signal.SIGKILL)
     while not stop.is_set():
         stop.wait(0.2)
     print("stub server: SIGTERM -> cleanup", flush=True)

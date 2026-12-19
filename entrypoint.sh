@@ -70,10 +70,36 @@ sys.exit(0 if d.get("run_id") == sys.argv[2] and d.get("status") == "RUNNING" el
 PY
 }
 
+# Variante A (Review #7): ein bereits geschriebenes Endergebnis bleibt erhalten; der Prozess-
+# abschluss wird zusaetzlich dokumentiert (process_exit_code, shutdown_clean).
+annotate_shutdown() {  # $1 = Exit-Code des Probe-Prozessbaums
+    python3 - "$PROBE_REPORT" "${PROBE_RUN_ID:-}" "$1" <<'PY'
+import json, os, sys
+path, run_id, rc = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    d = json.load(open(path))
+except (OSError, ValueError):
+    sys.exit(1)
+if d.get("run_id") != run_id or d.get("status") != "FINISHED":
+    sys.exit(0)
+d["process_exit_code"] = rc
+d["shutdown_clean"] = rc == d.get("exit_code")
+tmp = f"{path}.tmp-{os.getpid()}"
+try:
+    with open(tmp, "w") as f:
+        json.dump(d, f, indent=2)
+    os.replace(tmp, path)
+except OSError as exc:
+    print(f"[entrypoint] FEHLER: Report {path} nicht aktualisierbar: {exc}", flush=True)
+    sys.exit(14)
+PY
+}
+
 on_exit() {
     local rc="$1" final="$1"
     if [[ "${MODE:-}" == "probe" && "${LOCK_HELD:-0}" == "1" && "${RUNNING_WRITTEN:-0}" == "1" ]]; then
         if [[ "${PROBE_LAUNCHED:-0}" == "1" ]]; then
+            annotate_shutdown "$rc" || final=14
             if report_still_running; then
                 # Kein Ergebnis im Report. rc=0 waere hier widerspruechlich -> technischer Fehler.
                 [[ "$rc" -eq 0 ]] && final=14
@@ -375,12 +401,14 @@ case "${MODE}" in
             rep "[WARN] Netz-Isolation deaktiviert (NET_ISOLATE=0)"
         fi
         selftest_ok=0
+        selftest_ran=0
         if [[ "$files_ok" -ne 1 ]]; then
             log "FAIL Pflichtdateien: prod.keys, Switch-1- und Switch-2-Firmware muessen eindeutig vorhanden und vollstaendig sein."
             rep "[FAIL] Pflichtdateien fehlen, sind mehrdeutig oder unvollstaendig"
             rc=1
         elif [[ "$rc" -eq 0 ]]; then
             log "Vorab-Test OK -> zusaetzlich Upstream-Selftest (Keys, Katalog, LDN-Krypto, LCS+nim E2E lokal)"
+            selftest_ran=1
             SELF_LOG="$(mktemp)"
             python3 "$APP" --self-test --prod-keys "$PROD_KEYS" --nx1-fw "$NX1_FW" --fw-dir "$NX2_DIR" --no-log-file 2>&1 | tee "$SELF_LOG"
             src=${PIPESTATUS[0]}
@@ -388,11 +416,13 @@ case "${MODE}" in
                 log "FEHLER: Selftest ohne PASS-Zeile -> nicht als bestanden gewertet."; src=1
             fi
             rm -f "$SELF_LOG"
-            if [[ "$src" -eq 0 ]]; then selftest_ok=1; log "Upstream-Selftest PASS"; rep "[PASS] Upstream-Selftest"
-            else rc="$src"; log "Upstream-Selftest FAIL (rc=$src)"; rep "[FAIL] Upstream-Selftest rc=$src"; fi
+            if [[ "$src" -eq 0 ]]; then selftest_ok=1; log "Upstream-Selftest PASS"; rep "[PASS] Upstream-Selftest ausgefuehrt und bestanden"
+            else rc="$src"; log "Upstream-Selftest AUSGEFUEHRT UND FEHLGESCHLAGEN (rc=$src)"; rep "[FAIL] Upstream-Selftest ausgefuehrt und fehlgeschlagen (rc=$src)"; fi
         fi
-        [[ "$selftest_ok" -ne 1 ]] && rep "[FAIL] Upstream-Selftest nicht ausgefuehrt"
-        [[ "$rc" -eq 0 && "$selftest_ok" -ne 1 ]] && { log "FAIL: Upstream-Selftest wurde nicht ausgefuehrt."; rc=1; }
+        if [[ "$selftest_ran" -ne 1 ]]; then
+            rep "[FAIL] Upstream-Selftest NICHT AUSGEFUEHRT (vorherige Pruefungen nicht bestanden)"
+            [[ "$rc" -eq 0 ]] && { log "FAIL: Upstream-Selftest wurde nicht ausgefuehrt."; rc=1; }
+        fi
         if [[ "$rc" -eq 0 ]]; then rep "[ERGEBNIS] ALLES OK (rc=0)"; else rep "[ERGEBNIS] NICHT BEREIT (rc=$rc)"; fi
         log "Report: $DATA/preflight_report.txt"
         if [[ "$rc" -eq 0 ]]; then

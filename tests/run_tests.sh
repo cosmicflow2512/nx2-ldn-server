@@ -220,6 +220,9 @@ check "vollstaendig + FW_DIR -> rc=0, Selftest, ALLES OK" '[[ $rc -eq 0 ]] && gr
 check "  Report enthaelt Endergebnis" 'grep -q "\[ERGEBNIS\] ALLES OK" "$T/r3/preflight_report.txt"'
 out=$(FW_DIR=firmwares/A STUB_SELFTEST_RC=3 runcheck "$T/r3"); rc=$?
 check "Selftest-Fehler -> rc!=0 und im Report" '[[ $rc -ne 0 ]] && grep -q "\[FAIL\] Upstream-Selftest" "$T/r3/preflight_report.txt" && grep -q "NICHT BEREIT" "$T/r3/preflight_report.txt"'
+check "  fehlgeschlagener Selftest NICHT zusaetzlich als 'nicht ausgefuehrt' gemeldet" 'grep -q "ausgefuehrt und fehlgeschlagen" "$T/r3/preflight_report.txt" && ! grep -q "NICHT AUSGEFUEHRT" "$T/r3/preflight_report.txt"'
+out=$(runcheck "$T/r4"); rc=$?
+check "  Selftest bei vorherigem FAIL: 'NICHT AUSGEFUEHRT'" 'grep -q "NICHT AUSGEFUEHRT" "$T/r4/preflight_report.txt"'
 
 # ---------------------------------------------------------------- preflight: belegtes Interface
 echo "== preflight.py (belegtes Interface)"
@@ -361,6 +364,10 @@ check "serve mit --manual -> Exit 2 vor AP-Start" '[[ $rc -eq 2 ]] && ! grep -q 
 STUB_SELF_KILL=1 envx "$D" "" probe; rc=$?
 check "SIGKILL des Probe-Prozesses ueber vollen Prozessbaum -> Container-Exit 137" '[[ $rc -eq 137 ]]'
 check "  Report: ABORTED mit 137 (nicht 247)" 'python3 -c "import json;d=json.load(open(\"$D/probe_report.json\"));assert d[\"status\"]==\"ABORTED\" and d[\"exit_code\"]==137"'
+STUB_KILL_AFTER_RESULT=1 envx "$D" "" probe; rc=$?
+check "SIGKILL NACH gespeichertem Ergebnis -> Exit 137, Ergebnis bleibt (Variante A)" '[[ $rc -eq 137 ]] && python3 -c "import json;d=json.load(open(\"$D/probe_report.json\"));assert d[\"status\"]==\"FINISHED\" and d[\"result\"]==\"PROBE_OK\" and d[\"exit_code\"]==0 and d[\"process_exit_code\"]==137 and d[\"shutdown_clean\"] is False"'
+envx "$D" "" probe; rc=$?
+check "sauberes Ende -> shutdown_clean true, process_exit_code = exit_code" '[[ $rc -eq 0 ]] && python3 -c "import json;d=json.load(open(\"$D/probe_report.json\"));assert d[\"shutdown_clean\"] is True and d[\"process_exit_code\"]==0"'
 mkdir -p "$T/repdir/probe_report.json"
 out=$(cd "$T" && PROBE_SCENARIO="[$SU,$SUB,[\"progress\",1]]" PROBE_REPORT="$T/repdir/probe_report.json" STUB_RX="$T/rx" \
       python3 "$STUB/serve_watch.py" --probe --fw-dir "$D/firmwares/A" 2>&1); rc=$?
