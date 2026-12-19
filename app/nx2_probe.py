@@ -1,22 +1,29 @@
 #!/usr/bin/env python3
 """MODE=probe (container add-on, not part of upstream).
 
-Runs the upstream LDN server unchanged, but swaps the nim delivery handler for
-a probe handler:
+Runs the upstream LDN server unchanged but swaps the nim delivery handler:
   * answers every GetMetaPackagedContentInfo request (metadata only)
   * streams only meta NCAs (*.cnmt.nca, a few KB each) so the Switch 2 can
-    resolve its full list of required metas
+    resolve the list of metas it wants
   * stops BEFORE the first real content NCA and does not acknowledge
     UpdateProgress, so no firmware content is transferred
-Result:
-  * a meta that is missing from the package (e.g. 0x040000000000084e)
-    -> console needs packages the firmware package lacks (Variation 12)
-  * UpdateProgress or a request for real content without anything missing
-    -> the package covers everything this console asks for
-After the result the server shuts down on its own.
+
+The probe only reports what happened in this session. It is NOT a guarantee
+that a full update will succeed. Package completeness is checked separately
+(validate_fw.py, run by the entrypoint before the probe starts).
+
+Exit codes:
+   0 PROBE_OK              every meta requested in this session was present
+  10 PROBE_MISSING_META    a requested meta is not in the package
+  11 PROBE_MISSING_CONTENT a requested content is not in the package
+  12 PROBE_INCONCLUSIVE    session ended before a meaningful result (or no client)
+  13 PROBE_SESSION_ERROR   protocol/session error
+A JSON report is written to $PROBE_REPORT (default /data/probe_report.json).
 """
 from __future__ import annotations
 
+import datetime as _dt
+import json
 import logging
 import os
 import signal
@@ -30,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import nx2_ldn_server  # noqa: E402
 from nx2_pc_server import (  # noqa: E402
+    CHUNK_SIZE,
     DELIVERY_HEADER_STRUCT,
     DELIVERY_MAGIC_REQUEST,
     GET_CONTENT_ARG_STRUCT,
@@ -38,104 +46,151 @@ from nx2_pc_server import (  # noqa: E402
     MSG_GET_CONTENT,
     MSG_GET_META_PACKAGED_CONTENT_INFO,
     MSG_UPDATE_PROGRESS,
-    CHUNK_SIZE,
     _recv_exact,
     _send_reply_header,
 )
 
 LOG = logging.getLogger("probe")
+CODES = {"PROBE_OK": 0, "PROBE_MISSING_META": 10, "PROBE_MISSING_CONTENT": 11,
+         "PROBE_INCONCLUSIVE": 12, "PROBE_SESSION_ERROR": 13}
+STATE: dict = {"result": None, "code": None, "reason": "", "requested": [], "missing": [],
+               "meta_ncas": 0, "stop_point": None}
 _done = threading.Event()
+FW_DIR = ""
 
 
-def _result(lines: list[str]) -> None:
+def _h(tid: int) -> str:
+    return f"0x{tid:016x}"
+
+
+def write_report(catalog=None) -> None:
+    path = os.environ.get("PROBE_REPORT", "/data/probe_report.json")
+    sysup = getattr(catalog, "sysupdate_meta", None) if catalog is not None else None
+    rep = {
+        "timestamp": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+        "result": STATE["result"] or "PROBE_INCONCLUSIVE",
+        "exit_code": STATE["code"] if STATE["code"] is not None else CODES["PROBE_INCONCLUSIVE"],
+        "reason": STATE["reason"] or "keine Sitzung mit der Switch 2",
+        "firmware_dir": FW_DIR,
+        "firmware_version": None if sysup is None else f"0x{sysup.version:08x}",
+        "metas_requested": len(STATE["requested"]),
+        "requested_title_ids": sorted({_h(t) for t, _v, _ty in STATE["requested"]}),
+        "missing": [{"title_id": _h(t), "version": f"0x{v:08x}", "type": ty} for t, v, ty in STATE["missing"]],
+        "meta_ncas_sent": STATE["meta_ncas"],
+        "stopped_at": STATE["stop_point"],
+        "full_install_tested": False,
+    }
+    try:
+        Path(path).write_text(json.dumps(rep, indent=2), encoding="utf-8")
+        LOG.warning("PROBE: Report geschrieben: %s", path)
+    except OSError as exc:
+        LOG.error("PROBE: Report nicht schreibbar (%s): %s", path, exc)
+
+
+def _result(kind: str, reason: str, lines: list[str], catalog=None) -> None:
+    if _done.is_set():
+        return
+    STATE.update(result=kind, code=CODES[kind], reason=reason)
+    LOG.warning("PROBE-ERGEBNIS: %s (Exit-Code %d)", kind, CODES[kind])
     for line in lines:
         LOG.warning("PROBE-ERGEBNIS: %s", line)
+    write_report(catalog)
     _done.set()
-    # Let the upstream main loop clean up (AP down, wlan0 back to managed).
     threading.Timer(2.0, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
 
 
+OK_LINES = [
+    "Alle waehrend dieser Sitzung angeforderten Metadaten waren im Paket vorhanden.",
+    "Keine fehlenden Pakete festgestellt.",
+    "Die vollstaendige Installation wurde nicht getestet. Das Ergebnis ist keine Garantie fuer ein erfolgreiches Firmware-Update.",
+]
+
+
 def probe_nim_client(conn: socket.socket, addr: tuple[str, int], catalog, dry_run: bool = False) -> None:  # noqa: ARG001
-    LOG.warning("PROBE: nim-Client verbunden %s:%d - nur Metadaten, es wird keine Firmware uebertragen", addr[0], addr[1])
-    metas = 0
-    meta_ncas = 0
-    meta_bytes = 0
+    LOG.warning("PROBE: nim-Client verbunden %s:%d - nur Metadaten, es wird keine Firmware-Datei uebertragen", addr[0], addr[1])
+    req = STATE["requested"]
     try:
         while True:
             raw = _recv_exact(conn, DELIVERY_HEADER_STRUCT.size)
             if raw is None:
-                LOG.warning("PROBE: Client getrennt (Metas=%d, Meta-NCAs=%d)", metas, meta_ncas)
-                if not _done.is_set():
-                    _result([f"UNKLAR: Switch 2 hat nach {metas} Metas getrennt, ohne dass etwas fehlte und vor UpdateProgress."])
+                _result("PROBE_INCONCLUSIVE", "Client hat getrennt",
+                        [f"Switch 2 hat nach {len(req)} Metas getrennt, ohne dass etwas fehlte und vor dem Firmware-Download."], catalog)
                 return
-            magic, msg_id, _pad, meta_size, data_size = DELIVERY_HEADER_STRUCT.unpack(raw)
+            magic, msg_id, _pad, meta_size, _data_size = DELIVERY_HEADER_STRUCT.unpack(raw)
             if magic != DELIVERY_MAGIC_REQUEST:
                 raise ValueError(f"Invalid delivery magic 0x{magic:08x}")
             if meta_size > 0:
                 _recv_exact(conn, meta_size)
 
             if msg_id == MSG_EXIT:
-                LOG.warning("PROBE: Client hat Exit gesendet (Metas=%d)", metas)
-                if not _done.is_set():
-                    _result([f"UNKLAR: Switch 2 hat die Sitzung nach {metas} Metas beendet."])
+                _result("PROBE_INCONCLUSIVE", "Client hat Exit gesendet",
+                        [f"Switch 2 hat die Sitzung nach {len(req)} Metas beendet."], catalog)
                 return
 
             if msg_id == MSG_GET_META_PACKAGED_CONTENT_INFO:
                 tid, ver, mtype, _it = META_KEY_STRUCT.unpack(_recv_exact(conn, META_KEY_STRUCT.size))
+                req.append((tid, ver, mtype))
                 me = catalog.metas_by_key.get((tid, ver, mtype))
                 if me is None:
                     m = catalog.metas_by_id_type.get((tid, mtype), [])
                     me = m[0] if len(m) == 1 else None
                 if me is None:
-                    var12 = 0x0400000000000840 <= tid <= 0x040000000000085F
-                    _result([
-                        f"META FEHLT: 0x{tid:016x} v0x{ver:08x} type={mtype} (nach {metas} gefundenen Metas)",
-                        "-> Diese Konsole braucht Pakete, die im Firmware-Paket fehlen."
-                        + (" Das ist ein Variation-12-Sprachausgabe-Paket -> Konsole ist VARIATION 12." if var12 else ""),
-                        "-> Es wurde keine Firmware uebertragen. MODE=serve mit diesem Paket NICHT starten.",
-                    ])
+                    STATE["missing"].append((tid, ver, mtype))
+                    STATE["stop_point"] = "missing_meta"
+                    lines = [
+                        f"Angeforderte Meta {_h(tid)} v0x{ver:08x} type={mtype} ist im Firmware-Paket NICHT vorhanden "
+                        f"(nach {len(req) - 1} vorhandenen Metas).",
+                        "Ein Paket, das diese Meta enthaelt, wird fuer diese Konsole benoetigt.",
+                    ]
+                    if tid == 0x040000000000084E:
+                        lines.append("Im GBAtemp-Thread wurde genau diese Meta im Zusammenhang mit zusaetzlichen "
+                                     "Sprachausgabe-Paketen (Variation 12) und Fehler 2211-0516 beobachtet.")
+                    lines.append("Es wurde keine Firmware-Datei uebertragen, nur Metadaten. MODE=serve mit diesem Paket nicht starten.")
+                    _result("PROBE_MISSING_META", f"Meta {_h(tid)} fehlt", lines, catalog)
                     return
                 payload = me.to_packaged_content_info()
                 _send_reply_header(conn, MSG_GET_META_PACKAGED_CONTENT_INFO, len(payload))
                 conn.sendall(payload)
-                metas += 1
-                LOG.info("PROBE: Meta %d OK 0x%016x v0x%08x", metas, tid, ver)
+                LOG.info("PROBE: Meta %d vorhanden %s v0x%08x", len(req), _h(tid), ver)
 
             elif msg_id == MSG_GET_CONTENT:
-                cid, flag = GET_CONTENT_ARG_STRUCT.unpack(_recv_exact(conn, GET_CONTENT_ARG_STRUCT.size))
+                cid, _flag = GET_CONTENT_ARG_STRUCT.unpack(_recv_exact(conn, GET_CONTENT_ARG_STRUCT.size))
                 fe = catalog.files_by_id.get(cid)
                 if fe is None:
-                    _result([f"CONTENT FEHLT: {cid.hex()} -> Firmware-Paket unvollstaendig. Nichts uebertragen."])
+                    STATE["stop_point"] = "missing_content"
+                    _result("PROBE_MISSING_CONTENT", f"Content {cid.hex()} fehlt",
+                            [f"Angeforderter Content {cid.hex()} ist im Paket NICHT vorhanden -> Paket unvollstaendig.",
+                             "Es wurde keine Firmware-Datei uebertragen."], catalog)
                     return
                 if not fe.path.name.endswith(".cnmt.nca"):
-                    _result([
-                        f"OK: Switch 2 hat alle {metas} Metas aufgeloest, nichts fehlt, sie verlangt jetzt echte Firmware ({fe.path.name}).",
-                        "-> VOR dem Senden gestoppt. Das Firmware-Paket passt zu dieser Konsole (Variation 11 reicht).",
-                        "-> MODE=serve kann gestartet werden.",
-                    ])
+                    STATE["stop_point"] = "first_content"
+                    _result("PROBE_OK", "Switch 2 verlangt die erste Firmware-Datei",
+                            [f"{len(req)} Metas angefordert, alle vorhanden. Gestoppt VOR der ersten Firmware-Datei ({fe.path.name})."]
+                            + OK_LINES, catalog)
                     return
                 _send_reply_header(conn, MSG_GET_CONTENT, fe.size)
                 with fe.path.open("rb") as f:
                     while chunk := f.read(CHUNK_SIZE):
                         conn.sendall(chunk)
-                meta_ncas += 1
-                meta_bytes += fe.size
-                LOG.info("PROBE: Meta-NCA %d %s (%d Bytes)", meta_ncas, fe.path.name, fe.size)
+                STATE["meta_ncas"] += 1
+                LOG.info("PROBE: Meta-NCA %d %s (%d Bytes)", STATE["meta_ncas"], fe.path.name, fe.size)
 
             elif msg_id == MSG_UPDATE_PROGRESS:
                 (total,) = struct.unpack("<q", _recv_exact(conn, 8))
-                _result([
-                    f"OK: Switch 2 hat alle {metas} Metas aufgeloest, nichts fehlt (Update-Groesse {total / 1048576:.1f} MB).",
-                    "-> Bei UpdateProgress gestoppt, VOR jeder Firmware. Das Paket passt zu dieser Konsole (Variation 11 reicht).",
-                    "-> MODE=serve kann gestartet werden.",
-                ])
+                STATE["stop_point"] = "update_progress"
+                if not req:
+                    _result("PROBE_INCONCLUSIVE", "UpdateProgress ohne Meta-Anfragen",
+                            ["Switch 2 meldete die Update-Groesse, ohne vorher Metas anzufordern - keine Aussage moeglich."], catalog)
+                    return
+                _result("PROBE_OK", "UpdateProgress erreicht",
+                        [f"{len(req)} Metas angefordert, alle vorhanden. Gestoppt bei UpdateProgress "
+                         f"({total / 1048576:.1f} MB), VOR der ersten Firmware-Datei."] + OK_LINES, catalog)
                 return
             else:
                 raise ValueError(f"Unsupported delivery message id={msg_id}")
     except Exception as exc:  # noqa: BLE001
         LOG.error("PROBE: nim-Sitzungsfehler (%s:%d): %s", addr[0], addr[1], exc)
-        if not _done.is_set():
-            _result([f"UNKLAR: Sitzungsfehler {exc}"])
+        _result("PROBE_SESSION_ERROR", f"Sitzungsfehler: {exc}", [f"Sitzungsfehler: {exc}"], catalog)
     finally:
         try:
             conn.close()
@@ -143,6 +198,19 @@ def probe_nim_client(conn: socket.socket, addr: tuple[str, int], catalog, dry_ru
             pass
 
 
-if __name__ == "__main__":
+def main(argv: list[str]) -> int:
+    global FW_DIR
+    if "--fw-dir" in argv:
+        i = argv.index("--fw-dir")
+        FW_DIR = argv[i + 1] if i + 1 < len(argv) else ""
     nx2_ldn_server.handle_nim_client = probe_nim_client
-    sys.exit(nx2_ldn_server.main(sys.argv[1:]))
+    rc = nx2_ldn_server.main(argv)
+    if STATE["code"] is None:
+        STATE.update(result="PROBE_INCONCLUSIVE", code=CODES["PROBE_INCONCLUSIVE"],
+                     reason="Server beendet ohne Sitzung" if rc == 0 else f"Server-Fehler rc={rc}")
+        write_report()
+    return STATE["code"]
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

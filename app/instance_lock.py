@@ -8,10 +8,12 @@ and that the kernel releases automatically when the holder dies.
 
 Usage: started in the background by entrypoint.sh. Prints "LOCKED" and keeps
 the socket until the parent process (the entrypoint) is gone.
-Prints "BUSY" and exits 1 if another instance holds the lock.
+Prints "BUSY" and exits 1 if another instance holds the lock,
+"ERROR <msg>" and exits 2 on any other failure (e.g. no host network).
 """
 from __future__ import annotations
 
+import errno
 import os
 import socket
 import sys
@@ -25,9 +27,12 @@ def main() -> int:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         s.bind(NAME)
-    except OSError:
-        print("BUSY", flush=True)
-        return 1
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            print("BUSY", flush=True)
+            return 1
+        print(f"ERROR {exc}", flush=True)
+        return 2
     print("LOCKED", flush=True)
     sys.stdout.close()
     while os.getppid() == parent:

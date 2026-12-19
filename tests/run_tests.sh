@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Regression tests for the container add-ons (entrypoint.sh, extract_fw.py,
-# instance_lock.py, serve_watch.py, firewall isolation).
-# No Wi-Fi stick, no Switch 2, no real keys/firmware needed: upstream calls are stubbed.
-# Firewall tests need root + iptables/ip6tables (CI runs this with sudo).
+# Regression tests for the container add-ons (entrypoint.sh, extract_fw.py, validate_fw.py,
+# nx2_probe.py, serve_watch.py, preflight.py, instance_lock.py, firewall isolation).
+# Uses the REAL upstream catalog loader (nx2_pc_server.py) on synthetic firmware in the
+# real on-disk format (tests/mkfw.py). Stubbed: the LDN server itself (no Wi-Fi, no Switch 2).
+# Firewall / serve tests need root + iptables-nft (CI runs this with sudo).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 T="$(mktemp -d)"
@@ -10,173 +11,249 @@ PASS=0; FAIL=0
 ok()   { echo "PASS  $*"; PASS=$((PASS+1)); }
 bad()  { echo "FAIL  $*"; FAIL=$((FAIL+1)); }
 check(){ if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+MKFW="python3 $ROOT/tests/mkfw.py"
 
-# ---------------------------------------------------------------- stubs
+# ---------------------------------------------------------------- test app dir
 STUB="$T/app"; mkdir -p "$STUB"
-cp "$ROOT"/app/extract_fw.py "$ROOT"/app/instance_lock.py "$ROOT"/app/serve_watch.py "$STUB/"
-cat > "$STUB/nx2_pc_server.py" <<'PY'
-# Stub of the upstream catalog loader: accepts a folder when every .cnmt has a .cnmt.nca
-# and no file is named BAD*. Real SHA-256 checks are upstream's job.
-from pathlib import Path
-class _M:
-    version = 0x5c01753c
-    title_id = 0x0400000000000816
-class _C:
-    def __init__(s, d):
-        files = [p.name for p in Path(d).iterdir()]
-        if any(f.startswith("BAD") for f in files):
-            raise ValueError("SHA-256 mismatch (stub)")
-        s.files_by_id = {f: 1 for f in files if f.endswith(".nca")}
-        s.metas_by_key = {(0x0400000000000816 if i == 0 else i, 1, 1): 1 for i, f in enumerate(sorted(files)) if f.endswith(".cnmt") and not f.endswith(".cnmt.nca")}
-        s.sysupdate_meta = _M() if s.metas_by_key else None
-def load_firmware_catalog(d, verify_sha256=True, exfat_only=False):
-    return _C(d)
+cp "$ROOT"/app/{extract_fw.py,validate_fw.py,instance_lock.py,serve_watch.py,nx2_probe.py,preflight.py,nx2_pc_server.py,nx1_keys.py,ldn_nl80211.py,lcs_host.py} "$STUB/"
+cp "$ROOT/tests/stub_ldn_server.py" "$STUB/nx2_ldn_server.py"
+mkdir -p "$T/stubpf"; cp "$STUB"/* "$T/stubpf/"
+cat > "$T/stubpf/preflight.py" <<'PY'
+import sys; print("stub preflight", " ".join(sys.argv[1:])); sys.exit(0)
 PY
-cat > "$STUB/nx2_ldn_server.py" <<'PY'
-import signal, sys, time
-if "--self-test" in sys.argv: print("[PASS] stub self-test"); sys.exit(0)
-if "--detect-iface" in sys.argv: print("wlan0"); sys.exit(0)
-signal.signal(signal.SIGTERM, lambda *a: (print("stub server: SIGTERM -> cleanup"), sys.exit(0)))
-print("LDN AP LIVE! (stub)", flush=True)
-while True: time.sleep(0.2)
+zipdir() {  # $1=folder $2=zip
+    python3 - "$1" "$2" <<'PY'
+import sys, zipfile, os
+src, dst = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(dst, "w", zipfile.ZIP_STORED) as z:
+    for n in sorted(os.listdir(src)):
+        z.write(os.path.join(src, n), "NX2_23_0_1/" + n)
 PY
-cat > "$STUB/preflight.py" <<'PY'
-import sys
-print("stub preflight", " ".join(sys.argv[1:]))
-sys.exit(0)
-PY
-
-mkzip() {  # $1=zip  $2..=member names (content = name)
-    python3 - "$@" <<'PY'
-import sys, zipfile
-z = zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_STORED)
-for n in sys.argv[2:]:
-    z.writestr("NX2_23_0_1/" + n, ("data-" + n) * 50)
-z.close()
-PY
-}
-GOOD=(a.cnmt a.cnmt.nca b.cnmt b.cnmt.nca c.nca d.nca)
-
-# ---------------------------------------------------------------- extract_fw.py
-echo "== extract_fw.py"
-D="$T/x1"; mkdir -p "$D"; mkzip "$D/Switch2-Firmware.zip" "${GOOD[@]}"
-python3 "$STUB/extract_fw.py" "$D/Switch2-Firmware.zip" "$D/firmwares/NX2_from_zip" >/dev/null; rc=$?
-check "gueltiges ZIP wird entpackt (rc=0)" '[[ $rc -eq 0 ]]'
-check "Marker .complete vorhanden" '[[ -f $D/firmwares/NX2_from_zip/.complete ]]'
-check "kein tmp-Ordner uebrig" '[[ -z $(ls -A $D/firmwares | grep tmp) ]]'
-python3 "$STUB/extract_fw.py" "$D/Switch2-Firmware.zip" "$D/firmwares/NX2_from_zip" | grep -q "nichts zu tun"
-check "zweiter Lauf entpackt nicht erneut" '[[ $? -eq 0 ]]'
-
-D="$T/x2"; mkdir -p "$D"; mkzip "$D/Switch2-Firmware.zip" "${GOOD[@]}"
-python3 - "$D/Switch2-Firmware.zip" <<'PY'
-import sys
-p = sys.argv[1]; b = bytearray(open(p, "rb").read())
-i = b.find(b"data-c.nca"); b[i + 5] ^= 0xFF   # flip a byte inside stored data -> CRC mismatch
-open(p, "wb").write(b)
-PY
-python3 "$STUB/extract_fw.py" "$D/Switch2-Firmware.zip" "$D/firmwares/NX2_from_zip" >/dev/null; rc=$?
-check "beschaedigtes ZIP (CRC) -> rc=1" '[[ $rc -eq 1 ]]'
-check "beschaedigtes ZIP -> kein Zielordner" '[[ ! -e $D/firmwares/NX2_from_zip ]]'
-check "beschaedigtes ZIP -> kein tmp-Ordner" '[[ -z $(ls -A $D/firmwares) ]]'
-
-D="$T/x3"; mkdir -p "$D"; mkzip "$D/Switch2-Firmware.zip" a.cnmt a.cnmt.nca b.cnmt c.nca
-python3 "$STUB/extract_fw.py" "$D/Switch2-Firmware.zip" "$D/firmwares/NX2_from_zip" >/dev/null; rc=$?
-check "unvollstaendiges ZIP (.cnmt != .cnmt.nca) -> rc=1" '[[ $rc -eq 1 && ! -e $D/firmwares/NX2_from_zip ]]'
-
-D="$T/x4"; mkdir -p "$D"; mkzip "$D/Switch2-Firmware.zip" "${GOOD[@]}" BADx.nca
-python3 "$STUB/extract_fw.py" "$D/Switch2-Firmware.zip" "$D/firmwares/NX2_from_zip" >/dev/null; rc=$?
-check "SHA-256-Fehler (Katalog) -> rc=1, nichts uebernommen" '[[ $rc -eq 1 && ! -e $D/firmwares/NX2_from_zip ]]'
-
-# ---------------------------------------------------------------- resolve_files
-echo "== resolve_files (entrypoint.sh)"
-res() {  # $1=data dir, env passthrough; prints NX2_DIR and rc
-    ( export DATA_DIR="$1" APP_DIR="$STUB" ENTRYPOINT_SOURCE_ONLY=1 EXTRA_ARGS="${EXTRA_ARGS:-}"
-      source "$ROOT/entrypoint.sh"; resolve_files >/dev/null 2>&1; echo "rc=$? nx2=$NX2_DIR" )
 }
 mkbase() { mkdir -p "$1"; touch "$1/prod.keys"; python3 -c "import zipfile;zipfile.ZipFile('$1/Switch1-Firmware 23.0.1.zip','w').writestr('x.nca','x')"; }
 
-D="$T/r1"; mkbase "$D"; mkzip "$D/Switch2-Firmware.23.0.1.zip" "${GOOD[@]}"
-mkdir -p "$D/firmwares/NX2_from_zip"; echo partial > "$D/firmwares/NX2_from_zip/a.cnmt"   # abgebrochene Extraktion (alt)
-out=$(res "$D")
-check "abgebrochene Extraktion wird verworfen und neu entpackt" '[[ $out == "rc=0 nx2=$D/firmwares/NX2_from_zip" && -f $D/firmwares/NX2_from_zip/.complete && -f $D/firmwares/NX2_from_zip/c.nca ]]'
+# ---------------------------------------------------------------- validate_fw.py
+echo "== validate_fw.py (Vollstaendigkeit)"
+V="python3 $STUB/validate_fw.py"
+$MKFW "$T/v/ok";                          $V "$T/v/ok"   >/dev/null; check "vollstaendiges Paket -> rc=0" '[[ $? -eq 0 ]]'
+$MKFW "$T/v/dc" --drop-content 1;         $V "$T/v/dc"   >/dev/null; rc=$?
+check "referenzierte Content-NCA fehlt -> rc=1" '[[ $rc -eq 1 ]]'
+python3 -c "import sys;sys.path.insert(0,'$STUB');from nx2_pc_server import load_firmware_catalog as L;from pathlib import Path;L(Path('$T/v/dc'))" 2>/dev/null
+check "  (Upstream-Loader allein akzeptiert dieses Paket - Luecke bestaetigt)" '[[ $? -eq 0 ]]'
+$MKFW "$T/v/dm" --drop-meta-nca 2;        $V "$T/v/dm"   >/dev/null; check "Meta-NCA zu einer .cnmt fehlt -> rc=1" '[[ $? -eq 1 ]]'
+$MKFW "$T/v/bs" --bad-size 0;             $V "$T/v/bs"   >/dev/null; check "Groesse passt nicht zur CNMT -> rc=1" '[[ $? -eq 1 ]]'
+$MKFW "$T/v/or" --orphan;                 out=$($V "$T/v/or"); rc=$?
+check "verwaiste Content-NCA -> WARN, rc=0" '[[ $rc -eq 0 ]] && grep -q "WARN" <<<"$out"'
+$MKFW "$T/v/la" --list-absent 0x040000000000084e; out=$($V "$T/v/la"); rc=$?
+check "vom SystemUpdate gelistet, nicht im Paket -> nur INFO (rc=0)" '[[ $rc -eq 0 ]] && grep -q "INFO: 1 vom SystemUpdate" <<<"$out"'
 
-D="$T/r2"; mkbase "$D"; mkdir -p "$D/firmwares/A" "$D/firmwares/B"; touch "$D/firmwares/A/x.cnmt" "$D/firmwares/B/y.cnmt"
-out=$(res "$D")
-check "mehrere Firmware-Ordner -> Fehler (rc!=0, keine Wahl)" '[[ $out == "rc=1 nx2=" ]]'
-out=$(FW_DIR=firmwares/B res "$D")
-check "explizit gesetztes FW_DIR wird verwendet" '[[ $out == "rc=0 nx2=$D/firmwares/B" ]]'
-out=$(FW_DIR=firmwares/NOPE res "$D")
-check "FW_DIR ohne .cnmt -> Fehler" '[[ $out == "rc=1 nx2=" ]]'
-out=$(EXTRA_ARGS="--fw-dir /data/x" res "$D")
-check "--fw-dir in EXTRA_ARGS wird abgelehnt" '[[ $out == rc=1* ]]'
+# ---------------------------------------------------------------- extract_fw.py
+echo "== extract_fw.py"
+X="python3 $STUB/extract_fw.py"
+D="$T/x1"; mkdir -p "$D"; zipdir "$T/v/ok" "$D/Switch2-Firmware.zip"
+$X "$D/Switch2-Firmware.zip" "$D/firmwares/NX2_from_zip" >/dev/null; rc=$?
+check "gueltiges ZIP -> rc=0, Marker, kein tmp" '[[ $rc -eq 0 && -f $D/firmwares/NX2_from_zip/.complete && -z $(ls -A $D/firmwares | grep -v NX2_from_zip) ]]'
+$X "$D/Switch2-Firmware.zip" "$D/firmwares/NX2_from_zip" | grep -q "nichts zu tun"
+check "zweiter Lauf entpackt nicht erneut" '[[ $? -eq 0 ]]'
+# gleicher Name, gleiche Groesse, gleiche mtime, anderer Inhalt -> erkannt (SHA-256 statt Metadaten)
+python3 - "$D/Switch2-Firmware.zip" <<'PY'
+import sys, os, zipfile
+p = sys.argv[1]; st = os.stat(p); b = bytearray(open(p, "rb").read())
+z = zipfile.ZipFile(p); info = z.infolist()[-1]; z.close()
+off = info.header_offset + 30 + len(info.filename.encode()) + len(info.extra)
+b[off] ^= 0x01; open(p, "wb").write(b); os.utime(p, (st.st_atime, st.st_mtime))
+PY
+out=$($X "$D/Switch2-Firmware.zip" "$D/firmwares/NX2_from_zip"); rc=$?
+check "ZIP-Inhalt geaendert (gleiche Groesse/mtime) -> erkannt, CRC-Fehler, rc=1" '[[ $rc -eq 1 ]] && ! grep -q "nichts zu tun" <<<"$out"'
+check "  alter, vollstaendiger Ordner bleibt unveraendert" '[[ -f $D/firmwares/NX2_from_zip/.complete ]]'
 
-D="$T/r3"; mkbase "$D"; rm "$D/prod.keys"; mkdir -p "$D/firmwares/A"; touch "$D/firmwares/A/x.cnmt"
+D="$T/x2"; mkdir -p "$D"; zipdir "$T/v/dc" "$D/Switch2-Firmware.zip"
+$X "$D/Switch2-Firmware.zip" "$D/firmwares/NX2_from_zip" >/dev/null; rc=$?
+check "ZIP mit fehlender referenzierter NCA -> rc=1, kein Ordner" '[[ $rc -eq 1 && ! -e $D/firmwares/NX2_from_zip ]]'
+check "  kein tmp-Ordner uebrig" '[[ -z $(ls -A $D/firmwares) ]]'
+
+out=$(python3 - "$STUB" "$T/sw" <<'PY'
+import os, sys
+sys.path.insert(0, sys.argv[1]); import extract_fw as E
+from pathlib import Path
+base = Path(sys.argv[2]); tgt = base / "NX2_from_zip"; tmp = base / ".tmp"
+tgt.mkdir(parents=True); (tgt / "old").write_text("old"); tmp.mkdir(); (tmp / "new").write_text("new")
+real = os.rename; calls = {"n": 0}
+def bad(a, b):
+    calls["n"] += 1
+    if calls["n"] == 2: raise OSError("simulierter rename-Fehler")
+    return real(a, b)
+E.os.rename = bad
+try: E.swap_in(tmp, tgt)
+except OSError: pass
+E.os.rename = real
+print("restored" if (tgt / "old").exists() else "lost")
+PY
+)
+check "Fehler beim finalen Austausch -> alter Ordner wiederhergestellt" '[[ $out == *restored ]]'
+
+# ---------------------------------------------------------------- resolve_files
+echo "== resolve_files (entrypoint.sh)"
+res() { ( export DATA_DIR="$1" APP_DIR="$STUB" ENTRYPOINT_SOURCE_ONLY=1 EXTRA_ARGS="${EXTRA_ARGS:-}"
+          source "$ROOT/entrypoint.sh"; resolve_files >/dev/null 2>&1; echo "rc=$? nx2=$NX2_DIR" ); }
+
+D="$T/r1"; mkbase "$D"; zipdir "$T/v/ok" "$D/Switch2-Firmware.23.0.1.zip"
+mkdir -p "$D/firmwares/NX2_from_zip"; echo partial > "$D/firmwares/NX2_from_zip/aa.cnmt"
+out=$(res "$D")
+check "abgebrochene Extraktion (ohne Marker) wird ersetzt" '[[ $out == "rc=0 nx2=$D/firmwares/NX2_from_zip" && -f $D/firmwares/NX2_from_zip/.complete ]]'
+zipdir "$T/v/dc" "$D/Switch2-Firmware.23.0.1.zip"
+out=$(res "$D")
+check "defektes neues ZIP + altes Paket -> Fehler, KEIN Rueckfall" '[[ $out == "rc=1 nx2=" ]]'
+
+D="$T/r2"; mkbase "$D"; zipdir "$T/v/ok" "$D/Switch2-Firmware-a.zip"; cp "$D/Switch2-Firmware-a.zip" "$D/Switch2-Firmware-b.zip"
+check "mehrere Firmware-ZIPs -> Fehler" '[[ $(res "$D") == "rc=1 nx2=" ]]'
+
+D="$T/r3"; mkbase "$D"; mkdir -p "$D/firmwares"; cp -r "$T/v/ok" "$D/firmwares/A"; cp -r "$T/v/ok" "$D/firmwares/B"
+check "mehrere Firmware-Ordner -> Fehler" '[[ $(res "$D") == "rc=1 nx2=" ]]'
+check "FW_DIR waehlt Ordner" '[[ $(FW_DIR=firmwares/B res "$D") == "rc=0 nx2=$D/firmwares/B" ]]'
+check "FW_DIR ohne .cnmt -> Fehler" '[[ $(FW_DIR=firmwares/NOPE res "$D") == "rc=1 nx2=" ]]'
+check "--fw-dir in EXTRA_ARGS -> abgelehnt" '[[ $(EXTRA_ARGS="--fw-dir /x" res "$D") == rc=1* ]]'
+D="$T/r4"; mkbase "$D"; mkdir -p "$D/firmwares"; cp -r "$T/v/dc" "$D/firmwares/A"
+check "selbst angelegter, unvollstaendiger Ordner -> Fehler" '[[ $(res "$D") == "rc=1 nx2=" ]]'
+D="$T/r5"; mkbase "$D"; rm "$D/prod.keys"; mkdir -p "$D/firmwares"; cp -r "$T/v/ok" "$D/firmwares/A"
 check "fehlende prod.keys -> rc!=0" '[[ $(res "$D") == rc=1* ]]'
-D="$T/r4"; mkdir -p "$D/firmwares/A"; touch "$D/prod.keys" "$D/firmwares/A/x.cnmt"
+D="$T/r6"; mkdir -p "$D/firmwares"; touch "$D/prod.keys"; cp -r "$T/v/ok" "$D/firmwares/A"
 check "fehlende Switch-1-Firmware -> rc!=0" '[[ $(res "$D") == rc=1* ]]'
-D="$T/r5"; mkbase "$D"
+D="$T/r7"; mkbase "$D"
 check "fehlende Switch-2-Firmware -> rc!=0" '[[ $(res "$D") == "rc=1 nx2=" ]]'
 
-# ---------------------------------------------------------------- MODE=check exit codes
-echo "== MODE=check (Exit-Codes, kein falsches ALLES OK)"
-runcheck() { DATA_DIR="$1" APP_DIR="$STUB" MODE=check NET_ISOLATE=0 IFACE=auto CHANNEL=1 EXTRA_ARGS="" FW_DIR="${FW_DIR:-}" bash "$ROOT/entrypoint.sh" 2>&1; }
-out=$(runcheck "$T/r5"); rc=$?
-check "check ohne Switch-2-Firmware -> rc!=0" '[[ $rc -ne 0 ]]'
-check "check ohne Switch-2-Firmware -> kein 'ALLES OK'" '! grep -q "ALLES OK" <<<"$out"'
-out=$(runcheck "$T/r2"); rc=$?
-check "check mit mehreren Ordnern -> rc!=0, kein 'ALLES OK'" '[[ $rc -ne 0 ]] && ! grep -q "ALLES OK" <<<"$out"'
-out=$(FW_DIR=firmwares/A runcheck "$T/r2"); rc=$?
-check "check mit FW_DIR -> rc=0 und Selftest gelaufen" '[[ $rc -eq 0 ]] && grep -q "Upstream-Selftest PASS" <<<"$out" && grep -q "ALLES OK" <<<"$out"'
+# ---------------------------------------------------------------- MODE=check
+echo "== MODE=check (Exit-Codes, Report)"
+runcheck() { DATA_DIR="$1" APP_DIR="$T/stubpf" MODE=check NET_ISOLATE=0 IFACE=auto CHANNEL=1 EXTRA_ARGS="" FW_DIR="${FW_DIR:-}" STUB_SELFTEST_RC="${STUB_SELFTEST_RC:-0}" bash "$ROOT/entrypoint.sh" 2>&1; }
+out=$(runcheck "$T/r7"); rc=$?
+check "ohne Switch-2-Firmware -> rc!=0, kein ALLES OK" '[[ $rc -ne 0 ]] && ! grep -q "ALLES OK" <<<"$out"'
+out=$(runcheck "$T/r4"); rc=$?
+check "unvollstaendiges Paket -> rc!=0, kein ALLES OK" '[[ $rc -ne 0 ]] && ! grep -q "ALLES OK" <<<"$out"'
+out=$(FW_DIR=firmwares/A runcheck "$T/r3"); rc=$?
+check "vollstaendig + FW_DIR -> rc=0, Selftest, ALLES OK" '[[ $rc -eq 0 ]] && grep -q "Upstream-Selftest PASS" <<<"$out" && grep -q "ALLES OK" <<<"$out"'
+check "  Report enthaelt Endergebnis" 'grep -q "\[ERGEBNIS\] ALLES OK" "$T/r3/preflight_report.txt"'
+out=$(FW_DIR=firmwares/A STUB_SELFTEST_RC=3 runcheck "$T/r3"); rc=$?
+check "Selftest-Fehler -> rc!=0 und im Report" '[[ $rc -ne 0 ]] && grep -q "\[FAIL\] Upstream-Selftest" "$T/r3/preflight_report.txt" && grep -q "NICHT BEREIT" "$T/r3/preflight_report.txt"'
+
+# ---------------------------------------------------------------- preflight: belegtes Interface
+echo "== preflight.py (belegtes Interface)"
+out=$(python3 - "$STUB" <<'PY'
+import sys; sys.path.insert(0, sys.argv[1])
+import preflight as P
+import nx2_ldn_server as S
+class A: ifname="wlan0"; phy="phy0"; driver="rtw88_8822bu"; mac="x"; has_ap=has_monitor=has_ctrl_port=True; score=1
+S.discover_wireless_interfaces = lambda: [A()]
+class R:
+    def __init__(s, out=""): s.stdout=out; s.stderr=""
+def fake_run(*a, **k):
+    if a[:2] == ("iw", "dev") and a[-1] == "link": return R("Connected to 11:22:33:44:55:66")
+    if a[:2] == ("iw", "dev") and a[-1] == "info": return R("type managed")
+    if a[:2] == ("iw", "phy"): return R("Supported interface modes:\n * AP\n * monitor\nCONTROL_PORT_OVER_NL80211\n* 2412.0 MHz [1] (20.0 dBm)")
+    return R("")
+P.run = fake_run
+P.check_environment = lambda: None; P.check_ports = lambda: None
+P.check_files = lambda *a, **k: None
+called = []
+P.check_live_ap = lambda *a, **k: called.append(a)
+sys.argv = ["preflight.py"]
+rc = P.main()
+print("LIVE_CALLED" if called else "LIVE_SKIPPED", rc)
+PY
+)
+check "verbundenes WLAN-Interface -> Live-AP-Test NICHT ausgefuehrt, rc=1" '[[ $(tail -1 <<<"$out") == "LIVE_SKIPPED 1" ]]'
+
+# ---------------------------------------------------------------- MODE=probe
+echo "== MODE=probe (Ergebnisse, Exit-Codes, Report)"
+P="$T/p"; mkdir -p "$P"
+$MKFW "$P/v11"
+$MKFW "$P/v12" --with 0x040000000000084e
+probe() {  # $1=scenario json  $2=fw dir  [$3=carrier tid]
+    PRC=0
+    POUT=$(cd "$T" && PROBE_SCENARIO="$1" PROBE_REPORT="$T/probe.json" STUB_RX="$T/rx" \
+        python3 "$STUB/serve_watch.py" --probe --fw-dir "$2" ${3:+--carrier-tid $3} 2>&1) || PRC=$?
+}
+SU='["meta","0400000000000816",1543599420,3],["content_first_meta"]'
+SUB='["meta","0100000000000800",1543599420,1]'
+probe "[$SU,$SUB,[\"progress\",800000000]]" "$P/v11"
+check "alle angeforderten Metas vorhanden -> PROBE_OK, Exit 0" '[[ $PRC -eq 0 ]] && grep -q "PROBE_OK" <<<"$POUT"'
+check "  keine Aussage 'Variation 11 reicht', Hinweis keine Garantie" '! grep -qi "Variation 11 reicht" <<<"$POUT" && grep -q "keine Garantie" <<<"$POUT"'
+check "  probe_report.json mit Ergebnis, Exit-Code, Anzahl Metas" 'python3 -c "import json;d=json.load(open(\"$T/probe.json\"));assert d[\"result\"]==\"PROBE_OK\" and d[\"exit_code\"]==0 and d[\"metas_requested\"]==2 and d[\"full_install_tested\"] is False"'
+probe "[$SU,$SUB,[\"content_first_real\"]]" "$P/v11"
+check "erste echte Firmware-Datei angefragt -> PROBE_OK, Datei NICHT gesendet" '[[ $PRC -eq 0 ]] && [[ $(cat $T/rx) -lt 600 ]]'
+probe "[$SU,[\"meta\",\"040000000000084e\",1543599420,1]]" "$P/v11"
+check "084e angefordert, fehlt -> PROBE_MISSING_META, Exit 10, Thread-Hinweis" '[[ $PRC -eq 10 ]] && grep -q "PROBE_MISSING_META" <<<"$POUT" && grep -q "GBAtemp" <<<"$POUT"'
+probe "[$SU,[\"meta\",\"040000000000084e\",1543599420,1],[\"progress\",1]]" "$P/v12"
+check "084e angefordert und im Paket -> PROBE_OK, kein 'Variation 11'" '[[ $PRC -eq 0 ]] && ! grep -qi "Variation 11 reicht" <<<"$POUT"'
+probe "[$SU,[\"meta\",\"0100000000009999\",1543599420,1]]" "$P/v11"
+check "unbekannte fehlende ID -> Exit 10, neutral (kein TTS-Hinweis)" '[[ $PRC -eq 10 ]] && ! grep -q "Sprachausgabe" <<<"$POUT"'
+probe "[[\"progress\",5]]" "$P/v11"
+check "UpdateProgress ohne Metas -> PROBE_INCONCLUSIVE, Exit 12" '[[ $PRC -eq 12 ]]'
+probe "[$SU,[\"close\"]]" "$P/v11"
+check "Verbindungsabbruch -> PROBE_INCONCLUSIVE, Exit 12" '[[ $PRC -eq 12 ]]'
+probe "[$SU,[\"content\",\"ffffffffffffffffffffffffffffffff\"]]" "$P/v11"
+check "angeforderter Content fehlt -> Exit 11" '[[ $PRC -eq 11 ]]'
+probe "[$SU,$SUB,[\"progress\",1]]" "$P/v11" 0x0100C3601518C000
+check "alternativer Carrier wird angezeigt (Civ VII)" 'grep -q "Civilization VII" <<<"$POUT" && ! grep -q "Mario Kart" <<<"$POUT"'
+check "Startbanner ohne pauschale Variation-12-Ablehnung" '! grep -q "lehnen es ab" <<<"$POUT" && grep -q "kompatibel sein" <<<"$POUT"'
 
 # ---------------------------------------------------------------- instance lock
 echo "== Instanz-Sperre"
 python3 "$STUB/instance_lock.py" > "$T/lock1" & L1=$!
 sleep 0.5
-out=$(runcheck "$T/r2"); rc=$?
-check "zweite Instanz bricht ab (rc=4)" '[[ $rc -eq 4 ]] && grep -q "andere nx2-ldn-server-Instanz" <<<"$out"'
-kill $L1 2>/dev/null; wait $L1 2>/dev/null
-sleep 0.3
-out=$(FW_DIR=firmwares/A runcheck "$T/r2"); rc=$?
-check "nach Ende der ersten Instanz laeuft die naechste (Sperre freigegeben)" '[[ $rc -eq 0 ]]'
+out=$(FW_DIR=firmwares/A runcheck "$T/r3"); rc=$?
+check "zweite Instanz -> Exit 4 (BUSY)" '[[ $rc -eq 4 ]] && grep -q "andere nx2-ldn-server-Instanz" <<<"$out"'
+kill $L1 2>/dev/null; wait $L1 2>/dev/null; sleep 0.3
+out=$(FW_DIR=firmwares/A runcheck "$T/r3"); rc=$?
+check "Sperre nach Ende der ersten Instanz frei" '[[ $rc -eq 0 ]]'
+out=$(python3 - "$STUB" <<'PY'
+import sys, errno; sys.path.insert(0, sys.argv[1])
+import instance_lock as L
+class S:
+    def __init__(s, *a): pass
+    def bind(s, n): raise OSError(errno.EPERM, "nicht erlaubt")
+L.socket.socket = S
+print(L.main())
+PY
+)
+check "technischer Fehler der Sperre -> ERROR (Exit 2), nicht BUSY" '[[ $(head -1 <<<"$out") == ERROR* && $(tail -1 <<<"$out") == 2 ]]'
 
-# ---------------------------------------------------------------- firewall (root)
+# ---------------------------------------------------------------- firewall + serve/probe (root)
 if [[ "$(id -u)" -eq 0 ]] && command -v iptables-nft >/dev/null && iptables-nft -S INPUT >/dev/null 2>&1; then
     echo "== Firewall (IPv4 + IPv6, eigene Ketten)"
-    fw() { ( export ENTRYPOINT_SOURCE_ONLY=1 APP_DIR="$STUB" IPT_BACKEND=nft; source "$ROOT/entrypoint.sh"; "$@" ) ; }
-    # fremde Kette einer "anderen Instanz" anlegen
+    fw() { ( export ENTRYPOINT_SOURCE_ONLY=1 APP_DIR="$STUB" IPT_BACKEND=nft; bash -c "source $ROOT/entrypoint.sh; $1" ) 2>&1; }
     iptables-nft -N NX2_ffffff_IN; iptables-nft -I INPUT 1 -j NX2_ffffff_IN
-    out=$(fw bash -c 'source '"$ROOT"'/entrypoint.sh; isolate_up testif0 && isolate_verify && echo UP_OK; iptables-nft -S | grep -c "^-N ${CH_PREFIX}_"; isolate_down; iptables-nft -S | grep -c "^-N ${CH_PREFIX}_" ' 2>&1)
+    iptables-nft -N NX2_CUSTOM
+    out=$(fw 'isolate_up testif0 && isolate_verify && echo UP_OK; isolate_down')
     check "isolate_up + verify (IPv4)" 'grep -q UP_OK <<<"$out"'
     check "isolate_down entfernt nur eigene Ketten" 'iptables-nft -S | grep -q "^-N NX2_ffffff_IN"'
-    # IPv6-Regeln: if_inet6 vortaeuschen ist nicht moeglich; direkt mit V6=1 pruefen
-    # IPv6 kann im Testsystem im Kernel aus sein: pick_iptables ueberschreiben, damit ip6tables sicher mitlaeuft
-    out6=$(fw bash -c 'source '"$ROOT"'/entrypoint.sh
-        pick_iptables() { IPT=iptables-nft; IP6T=ip6tables-nft; V6=1; return 0; }
-        isolate_up testif0 && isolate_verify && echo V6_OK
-        ip6tables-nft -S INPUT | sed -n 2p; isolate_down; ip6tables-nft -S | grep -c "^-N ${CH_PREFIX}_"' 2>&1)
-    check "IPv6-Regeln (ip6tables) gesetzt und verifiziert" 'grep -q V6_OK <<<"$out6"'
-    check "IPv6-Regeln nach isolate_down entfernt" '[[ $(tail -1 <<<"$out6") == 0 ]]'
-    # stale cleanup mit Sperre
-    out=$(fw bash -c 'source '"$ROOT"'/entrypoint.sh; cleanup_stale' 2>&1)
-    check "cleanup_stale entfernt Ketten abgestuerzter Laeufe" '! iptables-nft -S | grep -q "^-N NX2_ffffff_IN"'
+    out6=$(fw 'pick_iptables() { IPT=iptables-nft; IP6T=ip6tables-nft; V6=1; return 0; }; isolate_up testif0 && isolate_verify && echo V6_OK; isolate_down; ip6tables-nft -S | grep -c "^-N ${CH_PREFIX}_"')
+    check "IPv6-Regeln gesetzt, verifiziert und entfernt" 'grep -q V6_OK <<<"$out6" && [[ $(tail -1 <<<"$out6") == 0 ]]'
+    fw 'cleanup_stale' >/dev/null
+    check "cleanup_stale entfernt Kette eines abgestuerzten Laufs" '! iptables-nft -S | grep -q "^-N NX2_ffffff_IN"'
+    check "cleanup_stale laesst fremde NX2_-Kette (NX2_CUSTOM) stehen" 'iptables-nft -S | grep -q "^-N NX2_CUSTOM"'
+    iptables-nft -X NX2_CUSTOM
 
-    echo "== MODE=serve: SIGTERM, Aufraeumen, Exit-Code"
-    D="$T/s1"; mkbase "$D"; mkdir -p "$D/firmwares/A"; touch "$D/firmwares/A/x.cnmt"
-    ( DATA_DIR="$D" APP_DIR="$STUB" MODE=serve NET_ISOLATE=1 IPT_BACKEND=nft IFACE=auto CHANNEL=1 LDN_MODE=ap \
-      EXTRA_ARGS="" CARRIER_TID="" CARRIER_VER="" HAS_EXFAT="" DRY_RUN=0 VERBOSE=0 FW_DIR="" \
-      bash "$ROOT/entrypoint.sh" > "$T/serve.log" 2>&1 ) & SP=$!
-    for _ in $(seq 1 40); do grep -q "LDN AP LIVE" "$T/serve.log" && break; sleep 0.25; done
+    echo "== MODE=serve / MODE=probe ueber entrypoint (SIGTERM, Exit-Codes, Aufraeumen)"
+    D="$T/s1"; mkbase "$D"; mkdir -p "$D/firmwares"; cp -r "$T/v/ok" "$D/firmwares/A"
+    envs=(DATA_DIR="$D" APP_DIR="$STUB" NET_ISOLATE=1 IPT_BACKEND=nft IFACE=auto CHANNEL=1 LDN_MODE=ap
+          EXTRA_ARGS="" CARRIER_TID="" CARRIER_VER="" HAS_EXFAT="" DRY_RUN=0 VERBOSE=0 FW_DIR="")
+    ( env "${envs[@]}" MODE=serve bash "$ROOT/entrypoint.sh" > "$T/serve.log" 2>&1 ) & SP=$!
+    for _ in $(seq 1 60); do grep -q "LDN AP LIVE" "$T/serve.log" && break; sleep 0.25; done
     during=$(iptables-nft -S | grep -c "^-N NX2_")
     kill -TERM $SP; wait $SP; rc=$?
-    check "serve setzt Isolation (Ketten vorhanden waehrend Lauf)" '[[ $during -ge 3 ]]'
-    check "serve beendet sich nach SIGTERM mit rc=0" '[[ $rc -eq 0 ]]'
-    check "Server-Kindprozess bekam SIGTERM" 'grep -q "stub server: SIGTERM" "$T/serve.log"'
-    check "Isolation nach Stop entfernt" '[[ $(iptables-nft -S | grep -c "^-N NX2_") -eq 0 ]]'
+    check "serve: Isolation aktiv waehrend Lauf" '[[ $during -ge 3 ]]'
+    check "serve: SIGTERM -> rc=0, Kindprozess beendet" '[[ $rc -eq 0 ]] && grep -q "stub server: SIGTERM" "$T/serve.log"'
+    check "serve: Isolation nach Stop entfernt" '[[ $(iptables-nft -S | grep -c "^-N NX2_") -eq 0 ]]'
+    env "${envs[@]}" MODE=probe PROBE_SCENARIO="[$SU,[\"meta\",\"040000000000084e\",1543599420,1]]" STUB_RX="$T/rx" \
+        bash "$ROOT/entrypoint.sh" > "$T/probe.log" 2>&1; rc=$?
+    check "probe ueber entrypoint: Exit-Code 10 bis zum Container durchgereicht" '[[ $rc -eq 10 ]]'
+    check "probe ueber entrypoint: probe_report.json in /data" '[[ -f $D/probe_report.json ]]'
+    check "probe: Isolation danach entfernt" '[[ $(iptables-nft -S | grep -c "^-N NX2_") -eq 0 ]]'
 else
-    echo "SKIP  Firewall-/serve-Tests (nicht root oder kein iptables-nft)"
+    echo "SKIP  Firewall-/serve-/probe-entrypoint-Tests (nicht root oder kein iptables-nft)"
 fi
 
-rm -rf "$T"
+[[ -n "${KEEP:-}" ]] || rm -rf "$T"; [[ -n "${KEEP:-}" ]] && echo "kept $T"
 echo
 echo "Ergebnis: PASS=$PASS FAIL=$FAIL"
 [[ "$FAIL" -eq 0 ]]

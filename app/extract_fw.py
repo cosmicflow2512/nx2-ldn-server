@@ -14,6 +14,7 @@ Usage: extract_fw.py <zip> <target-dir>
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -27,8 +28,11 @@ MARKER = ".complete"
 
 
 def zip_id(src: Path) -> dict:
-    st = src.stat()
-    return {"zip": src.name, "size": st.st_size, "mtime": int(st.st_mtime)}
+    h = hashlib.sha256()
+    with src.open("rb") as f:
+        while buf := f.read(1 << 20):
+            h.update(buf)
+    return {"zip": src.name, "size": src.stat().st_size, "sha256": h.hexdigest()}
 
 
 def is_complete(target: Path, src: Path | None) -> bool:
@@ -42,6 +46,23 @@ def is_complete(target: Path, src: Path | None) -> bool:
     except (OSError, ValueError):
         return False
     return all(data.get(k) == v for k, v in zip_id(src).items())
+
+
+def swap_in(tmp: Path, target: Path) -> None:
+    """Replace target with tmp; on failure the old target is restored."""
+    old = target.parent / f".{target.name}.old-{os.getpid()}"
+    had_old = target.exists()
+    if had_old:
+        log(f"alter Ordner {target.name} ist unvollstaendig oder veraltet -> wird ersetzt")
+        os.rename(target, old)
+    try:
+        os.rename(tmp, target)
+    except OSError:
+        if had_old:
+            os.rename(old, target)
+        raise
+    if had_old:
+        shutil.rmtree(old, ignore_errors=True)
 
 
 def log(msg: str) -> None:
@@ -90,19 +111,23 @@ def main() -> int:
             raise ValueError(f"Anzahl .cnmt ({cnmt}) != .cnmt.nca ({cnmt_nca}) -> unvollstaendig")
 
         from nx2_pc_server import load_firmware_catalog
+        from validate_fw import validate
 
         cat = load_firmware_catalog(tmp, verify_sha256=True, exfat_only=False)
         if cat.sysupdate_meta is None:
             raise ValueError("SystemUpdate-Meta fehlt")
-        log(f"SHA-256 OK: {len(cat.files_by_id)} NCAs, {len(cat.metas_by_key)} Metas, "
+        log(f"SHA-256 (Upstream) OK: {len(cat.files_by_id)} NCAs, {len(cat.metas_by_key)} Metas, "
             f"SystemUpdate v0x{cat.sysupdate_meta.version:08x}")
+        res = validate(tmp, verify_sha256=True)
+        for e in res.errors[:10]:
+            log(f"Vollstaendigkeit: {e}")
+        if not res.ok:
+            raise ValueError(f"Firmware unvollstaendig ({len(res.errors)} Fehler)")
+        log(f"Vollstaendigkeit OK: {res.content_present}/{res.content_refs} referenzierte Content-NCAs vorhanden, Groesse + SHA-256 passend")
 
         info = zip_id(src) | {"cnmt": cnmt, "cnmt_nca": cnmt_nca, "nca": nca}
         (tmp / MARKER).write_text(json.dumps(info))
-        if target.exists():
-            log(f"alter Ordner {target.name} ist unvollstaendig oder veraltet -> wird ersetzt")
-            shutil.rmtree(target)
-        os.rename(tmp, target)
+        swap_in(tmp, target)
         log(f"fertig -> {target}")
         return 0
     except Exception as exc:  # noqa: BLE001

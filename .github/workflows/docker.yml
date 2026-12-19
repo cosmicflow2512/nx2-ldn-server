@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install test deps
-        run: sudo apt-get update && sudo apt-get install -y iptables
+        run: sudo apt-get update && sudo apt-get install -y iptables python3-cryptography
       - name: Regression tests (incl. firewall as root)
         run: sudo bash tests/run_tests.sh
 

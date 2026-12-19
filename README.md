@@ -40,7 +40,7 @@ A Switch 1 firmware zip is read directly; no extraction needed.
 | MODE       | What it does                                                                                     | Contacts Switch 2 |
 |------------|--------------------------------------------------------------------------------------------------|-------------------|
 | `check`    | **Default.** Full pre-flight check, see below. Writes `/data/preflight_report.txt`              | no                |
-| `probe`    | Checks whether the firmware package fits this console (Variation 11/12). Metadata only, **no update**; stops before the first firmware file | yes (metadata only) |
+| `probe`    | Shows whether the console requests metas that are missing from the package. Metadata only, **no firmware file**; stops before the first firmware file. Exit code + `/data/probe_report.json` | yes (metadata only) |
 | `serve`    | Starts the LDN server (`PCUpdater`)                                                              | yes               |
 | `list`     | Lists Wi-Fi adapters only                                                                        | no                |
 | `selftest` | Runs only the upstream offline self-test (keys, catalog, crypto, LCS+nim E2E on localhost)       | no                |
@@ -49,9 +49,11 @@ A Switch 1 firmware zip is read directly; no extraction needed.
 ### What `MODE=check` tests
 
 1. **Environment:** root; `iw`/`ip` present; `cryptography` (AES-ECB/CTR, AES-CCM); `/proc/sys` writable (privileged); AF_PACKET raw socket; host network; `cfg80211`/`mac80211`; the nl80211 Generic Netlink family; `/dev/net/tun` plus creating a TAP device.
-2. **Adapter:** interface present; driver and USB ID, compared against the drivers confirmed in the thread; AP mode, monitor mode, `CONTROL_PORT_OVER_NL80211`, and the AP + monitor interface combination; the LDN channel is usable (no `disabled`/`no IR`/`radar`); regulatory domain; rfkill; whether the stick is already connected to a Wi-Fi network or holds an IP address (meaning the host is using it); leftover `ldn_mon`/`ldn-tap` interfaces from an earlier run.
+2. **Adapter:** interface present; driver and USB ID, compared against the drivers confirmed in the thread; AP mode, monitor mode, `CONTROL_PORT_OVER_NL80211`, and the AP + monitor interface combination; the LDN channel is usable (no `disabled`/`no IR`/`radar`); regulatory domain; rfkill; leftover `ldn_mon`/`ldn-tap` interfaces from an earlier run. **Interface busy** means connected to a Wi-Fi network, not of type `managed`, or holding a host IP address. It is a FAIL, and the live test is skipped.
 3. **Ports:** TCP 55555/55556 are free.
-4. **Files:** extracts the secrets from `prod.keys` + NX1_FW; checks the SHA-256 of every Switch 2 firmware file; checks the SystemUpdate meta and `has_exfat`; reports whether the package is Variation 11 or 12 (`0x040000000000084e` present or not).
+4. **Files:** extracts the secrets from `prod.keys` + NX1_FW; checks the SHA-256 of every Switch 2 firmware file (upstream); checks the SystemUpdate meta and `has_exfat`.
+   **Completeness** (`app/validate_fw.py`, container add-on): every `.cnmt` has its `.cnmt.nca`, and every content referenced in a `.cnmt` is present as a `.nca` with the expected size and full SHA-256 (FAIL otherwise). Orphan NCAs give a WARN. The upstream loader does not check this in normal mode: it would accept a package with a missing referenced NCA.
+   Neutral info: whether `0x040000000000084e` is in the package, and which metas the SystemUpdate lists that are not in the package. Which of them a console requests depends on the console; only `MODE=probe` shows that. Package size (299/150) is only a plausibility hint.
 5. **Live LDN AP**, using the upstream `LdnAccessPoint` class: SET_INTERFACE AP, START_AP with CONTROL_PORT_OVER_NL80211, CCMP key, frame registration, monitor VIF next to the AP, sending LDN advertisement Action frames for `CHECK_HOLD` seconds, then teardown back to `managed`. Runs once in `ap` mode and once in `ap-tap` mode. If the keys are present it uses the real secrets, otherwise random ones. The SSID is random and hidden. The Switch 2 does not need to be switched on.
 6. If everything passes and all files are present, the upstream `--self-test` runs as well.
 
@@ -100,24 +102,48 @@ iptables -S NX2_FWD; iptables -S NX2_IN; iptables -S FORWARD | sed -n 2p
 
 On the Switch 2 side, delete all saved Wi-Fi networks and unplug the dock's LAN cable, otherwise the console can still go online on its own.
 
-### `MODE=probe`: check the variation without updating
+### `MODE=probe`: what does this console request?
 
 `probe` runs the upstream server unchanged but swaps in its own nim handler (`app/nx2_probe.py`).
-The handler answers every meta request and sends only the meta NCAs (`*.cnmt.nca`, a few KB each), so the Switch 2 can resolve its full list.
-It stops before the first real firmware file or at `UpdateProgress`, whichever comes first. Then it prints the result and shuts the server down.
+The handler answers every meta request and sends only the meta NCAs (`*.cnmt.nca`, a few KB each).
+It stops before the first real firmware file or at `UpdateProgress`. Before starting, the entrypoint checks completeness the same way as `check`. An incomplete package does not start at all (exit code 2), so `PROBE_OK` cannot appear with an incomplete local package.
 
-- `OK ... Variation 11 is enough`: you can run `MODE=serve`.
-- `META FEHLT 0x040000000000084e ... VARIATION 12`: the package does not fit this console.
+| Result | Exit | Meaning |
+|---|---|---|
+| `PROBE_OK` | 0 | Every meta requested **in this session** was in the package. **Not a guarantee** that the full update will succeed. |
+| `PROBE_MISSING_META` | 10 | A requested meta is missing from the package. For `0x040000000000084e`, the GBAtemp thread observed this together with additional text-to-speech packages (Variation 12) and 2211-0516. |
+| `PROBE_MISSING_CONTENT` | 11 | A requested content is missing from the package. |
+| `PROBE_INCONCLUSIVE` | 12 | Session ended before a meaningful result (disconnect, Exit, UpdateProgress without metas, no client). |
+| `PROBE_SESSION_ERROR` | 13 | Protocol or session error. |
 
-On the Switch 2 you go through the same steps as for a real update. Afterwards the console shows an error, which is expected in probe mode.
-Not verified: whether the console stores the meta NCAs it received in a temporary location. The upstream `--dry-run` also sends a meta NCA and is described as "no flash".
-If a later attempt fails with 2211-0525, boot into maintenance mode (hold Volume + and − while powering on) and switch the console off again.
+Other exit codes: 1 general, 2 configuration (files), 3 firewall, 4 another instance is running.
+The report `/data/probe_report.json` contains: timestamp, result, exit code, reason, firmware folder and version, number of requested metas, requested and missing title IDs, and where the probe stopped.
 
-### Missing packages during `MODE=serve`
+The client variation the Switch 2 reports (`var=12`) says nothing on its own. GBAtemp post 10964376 documents a console with `var=12` that updated with a package without `084e`. The deciding factor is which metas the console actually requests.
+Not verified: whether the console temporarily stores the meta NCAs it received. The upstream `--dry-run` also sends a meta NCA and is described as "no flash". No guarantee is given that nothing on the console was changed.
+If a later attempt fails with 2211-0525: maintenance mode (hold Volume + and − while powering on), then switch the console off again.
 
-`serve` runs the server through `app/serve_watch.py`. At startup it reports whether the firmware package contains the Variation 12 packages (`0x040000000000084e`).
-If the Switch 2 then asks for a meta that is not in the package, a clear block appears in the log naming the title ID. For `0x0400000000000840`–`0x040000000000085f` the block says: Variation 12 console, the Variation 11 firmware will not work, nothing gets installed (2211-0516).
-When the container stops, it lists every meta that was missing during the run.
+### Watcher during `MODE=serve` / `MODE=probe`
+
+`app/serve_watch.py` shows at startup:
+- what is in the package, neutrally
+- the configured carrier, with known title IDs resolved to game names
+- for `serve`, the author's reported waiting times: phase 1 about 65–70 s at 0 %, phase 2 about 4–6 min. These are not guaranteed limits, and nothing is aborted automatically.
+
+Every 30 s it prints the time since the Switch 2 connected and since its last activity.
+When a requested meta is missing, a block appears that separates the observation from the presumed cause.
+
+## Hardware (status from the GBAtemp thread / own runs)
+
+| Status | Chipset / driver | Source |
+|---|---|---|
+| CONFIRMED (full transfer) | RTL8192EU / `rtl8xxxu` (TL-WN823N v2/v3) | author, Linux mini PC, post 10954669 |
+| CONFIRMED (full transfer, thread) | RTL8822BU / `rtw88_8822bu` | thread, Ubuntu Live USB (not verified by me) |
+| PREFLIGHT_ONLY | RTL8822BU / `rtw88_8822bu` (Archer T3U Plus, `2357:0138`) under Unraid 7.4.1 in this container | `MODE=check` incl. live AP passed on 2026-12-12 |
+| UNCONFIRMED | MT7612U `mt76x2u`, MT7921AU `mt7921u`, AR9271 `ath9k_htc` | author's README: "compatible", no transfer report |
+| KNOWN_ISSUES | Intel `iwlwifi` | author: drops LDN/AP frames |
+
+A passed `MODE=check` alone is not confirmation of full compatibility.
 
 ## Without the template
 

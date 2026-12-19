@@ -26,10 +26,17 @@ acquire_lock() {
     coproc LOCKP { exec python3 -u "${APP_DIR:-/app}/instance_lock.py"; }
     local line=""
     read -r -t 10 line <&"${LOCKP[0]}" || true
-    if [[ "$line" != "LOCKED" ]]; then
-        log "ABBRUCH: Eine andere nx2-ldn-server-Instanz laeuft bereits auf diesem Host (check/probe/serve teilen sich Stick und Firewall)."
-        exit 4
-    fi
+    case "$line" in
+        LOCKED) ;;
+        BUSY)
+            log "ABBRUCH: Eine andere nx2-ldn-server-Instanz laeuft bereits auf diesem Host (check/probe/serve teilen sich Stick und Firewall)."
+            exit 4 ;;
+        *)
+            log "ABBRUCH: Instanz-Sperre konnte nicht gesetzt werden (${line:-keine Antwort}). Laeuft der Container mit --net=host?"
+            exit 1 ;;
+    esac
+    # Sperre beim Ende des Startskripts sofort freigeben (nicht erst nach dem Poll-Intervall).
+    trap 'kill "$LOCKP_PID" 2>/dev/null; wait "$LOCKP_PID" 2>/dev/null' EXIT
     log "Instanz-Sperre gesetzt (id=$INST_ID)."
 }
 
@@ -77,8 +84,9 @@ isolate_down() {
     return 0
 }
 
-# Nur mit gehaltener Instanz-Sperre aufrufen: entfernt NX2_*-Ketten frueherer,
-# abgebrochener Laeufe (inkl. alter Namen NX2_IN/NX2_OUT/NX2_FWD).
+# Nur mit gehaltener Instanz-Sperre aufrufen: entfernt Ketten frueherer, abgebrochener
+# Laeufe - nur exakt nach eigenem Schema NX2_<6 hex>_(IN|OUT|FWD) bzw. alte Namen
+# NX2_IN/NX2_OUT/NX2_FWD. Andere NX2_*-Ketten (fremde Software) bleiben unberuehrt.
 cleanup_stale() {
     pick_iptables || return 0
     local t ch n=0
@@ -86,7 +94,7 @@ cleanup_stale() {
         while read -r ch; do
             [[ "$ch" == ${CH_PREFIX}_* ]] && continue
             _drop_chain "$t" "$ch"; n=$((n+1))
-        done < <("$t" -S 2>/dev/null | awk '$1=="-N" && $2 ~ /^NX2_/ {print $2}')
+        done < <("$t" -S 2>/dev/null | awk '$1=="-N" && ($2 ~ /^NX2_[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]_(IN|OUT|FWD)$/ || $2 ~ /^NX2_(IN|OUT|FWD)$/) {print $2}')
     done
     [[ "$n" -gt 0 ]] && log "Alte Firewall-Ketten frueherer Laeufe entfernt: $n"
     return 0
@@ -198,18 +206,28 @@ resolve_files() {
                 ls "$d"/*.cnmt >/dev/null 2>&1 && echo "$d"
             done
         }
-        local nx2zip=""
+        local zips=() f
         shopt -s nullglob nocaseglob
-        for f in "$DATA"/*switch2*firmware*.zip "$DATA"/*nx2*firmware*.zip "$DATA"/NX2*.zip; do nx2zip="$f"; break; done
+        for f in "$DATA"/*switch2*firmware*.zip "$DATA"/*nx2*firmware*.zip "$DATA"/NX2*.zip; do
+            [[ " ${zips[*]} " == *" $f "* ]] || zips+=("$f")
+        done
         shopt -u nullglob nocaseglob
+        if [[ "${#zips[@]}" -gt 1 ]]; then
+            log "FEHLER: Mehrere Switch-2-Firmware-ZIPs gefunden: ${zips[*]##*/}"
+            log "Lass nur ein ZIP liegen oder setze FW_DIR auf einen fertigen Ordner."
+            return 1
+        fi
         mapfile -t candidates < <(find_fw_dirs)
-        # ZIP vorhanden und noch kein (vollstaendiger, zum ZIP passender) NX2_from_zip -> transaktional entpacken
-        if [[ -n "$nx2zip" ]]; then
+        if [[ "${#zips[@]}" -eq 1 ]]; then
             local only_zipdir=1 c
             for c in "${candidates[@]}"; do [[ "$(basename "$c")" != "NX2_from_zip" ]] && only_zipdir=0; done
             if [[ "$only_zipdir" == 1 ]]; then
-                log "Switch-2-Firmware-ZIP: $(basename "$nx2zip") -> pruefe/entpacke nach $DATA/firmwares/NX2_from_zip"
-                python3 "${APP_DIR:-/app}/extract_fw.py" "$nx2zip" "$DATA/firmwares/NX2_from_zip" || log "FEHLER: Entpacken fehlgeschlagen -> keine Switch-2-Firmware."
+                log "Switch-2-Firmware-ZIP: $(basename "${zips[0]}") -> pruefe/entpacke nach $DATA/firmwares/NX2_from_zip"
+                if ! python3 "${APP_DIR:-/app}/extract_fw.py" "${zips[0]}" "$DATA/firmwares/NX2_from_zip"; then
+                    # Kein Rueckfall auf einen aelteren NX2_from_zip: das ZIP ist die gewollte Quelle.
+                    log "FEHLER: Entpacken/Pruefen des ZIPs fehlgeschlagen -> keine Switch-2-Firmware (kein Rueckfall auf alte Daten)."
+                    return 1
+                fi
                 mapfile -t candidates < <(find_fw_dirs)
             fi
         fi
@@ -218,6 +236,15 @@ resolve_files() {
         elif [[ "${#candidates[@]}" -gt 1 ]]; then
             log "FEHLER: Mehrere Firmware-Ordner gefunden: ${candidates[*]}"
             log "Setze die Variable FW_DIR (z. B. FW_DIR=firmwares/NX2_23_0_1) oder lass nur einen Ordner liegen."
+        fi
+    fi
+
+    # Vollstaendigkeit jedes gewaehlten Ordners pruefen (alle in den .cnmt referenzierten NCAs,
+    # Groesse + SHA-256) - auch fuer FW_DIR und selbst angelegte Ordner.
+    if [[ -n "$NX2_DIR" ]]; then
+        if ! python3 "${APP_DIR:-/app}/validate_fw.py" "$NX2_DIR"; then
+            log "FEHLER: Switch-2-Firmware in $NX2_DIR ist unvollstaendig oder fehlerhaft."
+            NX2_DIR=""
         fi
     fi
 
@@ -250,32 +277,45 @@ case "${MODE}" in
         [[ -n "$PROD_KEYS" ]] && CHK+=(--prod-keys "$PROD_KEYS")
         [[ -n "$NX1_FW" ]]    && CHK+=(--nx1-fw "$NX1_FW")
         [[ -n "$NX2_DIR" ]]   && CHK+=(--fw-dir "$NX2_DIR")
+        REPORT="$DATA/preflight_report.txt"
         python3 "${APP_DIR:-/app}/preflight.py" "${CHK[@]}"
         rc=$?
+        rep() { echo "$*" >> "$REPORT" 2>/dev/null || true; }
+        rep ""
+        rep "=== Entrypoint ($(date -u +%Y-%m-%dT%H:%M:%SZ)) ==="
+        rep "[INFO] Preflight rc=$rc"
+        rep "[INFO] Dateien: prod.keys=${PROD_KEYS:-FEHLT} | NX1=${NX1_FW:-FEHLT} | NX2=${NX2_DIR:-FEHLT}"
         if [[ "${NET_ISOLATE:-1}" == "1" ]]; then
             # Gleiche Regeln wie bei serve kurz setzen, pruefen, wieder entfernen (eigene Ketten dieser Instanz).
             if isolate_up nx2-check-dummy && isolate_verify; then
                 log "PASS Netz-Isolation: $IPT$([[ "$V6" == 1 ]] && echo " + $IP6T") funktioniert (Forward-DROP + nur 55555/55556 zum Host)."
+                rep "[PASS] Netz-Isolation ($IPT$([[ "$V6" == 1 ]] && echo " + $IP6T"))"
             else
                 log "FAIL Netz-Isolation: Regeln lassen sich nicht setzen -> MODE=serve wuerde abbrechen."
+                rep "[FAIL] Netz-Isolation"
                 rc=1
             fi
             isolate_down
             log "Hinweis Host: ip_forward=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null) | FORWARD-Policy: $("${IPT:-iptables-nft}" -S FORWARD 2>/dev/null | head -1)"
         else
             log "WARN Netz-Isolation deaktiviert (NET_ISOLATE=0)."
+            rep "[WARN] Netz-Isolation deaktiviert (NET_ISOLATE=0)"
         fi
         selftest_ok=0
         if [[ "$files_ok" -ne 1 ]]; then
-            log "FAIL Pflichtdateien: prod.keys, Switch-1- und Switch-2-Firmware muessen eindeutig vorhanden sein."
+            log "FAIL Pflichtdateien: prod.keys, Switch-1- und Switch-2-Firmware muessen eindeutig vorhanden und vollstaendig sein."
+            rep "[FAIL] Pflichtdateien fehlen, sind mehrdeutig oder unvollstaendig"
             rc=1
         elif [[ "$rc" -eq 0 ]]; then
             log "Vorab-Test OK -> zusaetzlich Upstream-Selftest (Keys, Katalog, LDN-Krypto, LCS+nim E2E lokal)"
             python3 "$APP" --self-test --prod-keys "$PROD_KEYS" --nx1-fw "$NX1_FW" --fw-dir "$NX2_DIR" --no-log-file
             src=$?
-            if [[ "$src" -eq 0 ]]; then selftest_ok=1; log "Upstream-Selftest PASS"; else rc="$src"; log "Upstream-Selftest FAIL (rc=$src)"; fi
+            if [[ "$src" -eq 0 ]]; then selftest_ok=1; log "Upstream-Selftest PASS"; rep "[PASS] Upstream-Selftest"
+            else rc="$src"; log "Upstream-Selftest FAIL (rc=$src)"; rep "[FAIL] Upstream-Selftest rc=$src"; fi
         fi
+        [[ "$selftest_ok" -ne 1 ]] && rep "[FAIL] Upstream-Selftest nicht ausgefuehrt"
         [[ "$rc" -eq 0 && "$selftest_ok" -ne 1 ]] && { log "FAIL: Upstream-Selftest wurde nicht ausgefuehrt."; rc=1; }
+        if [[ "$rc" -eq 0 ]]; then rep "[ERGEBNIS] ALLES OK (rc=0)"; else rep "[ERGEBNIS] NICHT BEREIT (rc=$rc)"; fi
         log "Report: $DATA/preflight_report.txt"
         if [[ "$rc" -eq 0 ]]; then
             log "ALLES OK -> naechster Schritt MODE=probe (Variation pruefen) oder MODE=serve."
@@ -334,6 +374,7 @@ case "${MODE}" in
         fi
         # Python als Kindprozess, damit die Regeln nach dem Stop wieder entfernt werden.
         # shellcheck disable=SC2086
+        export PROBE_REPORT="$DATA/probe_report.json"
         WATCH_ARGS=("${ARGS[@]}"); [[ "$MODE" == "probe" ]] && WATCH_ARGS+=(--probe)
         python3 -u "$(dirname "$APP")/serve_watch.py" "${WATCH_ARGS[@]}" ${EXTRA_ARGS} &
         CHILD=$!

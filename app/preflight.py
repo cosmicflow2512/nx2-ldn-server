@@ -29,6 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 RESULTS: list[tuple[str, str, str]] = []
+IFACE_BUSY: list[str] = []
 KNOWN_GOOD_DRIVERS = {
     "rtl8xxxu": "TL-WN823N v2/v3 (RTL8192EU), vom Autor getestet",
     "rtw88_8822bu": "RTL8822BU (z. B. Archer T3U Plus), im Thread bestaetigt (#259)",
@@ -237,13 +238,18 @@ def check_adapter(iface_req: str, channel: int) -> str | None:
     m = re.search(r"type (\S+)", devinfo)
     rec("INFO", "Aktueller Interface-Typ", m.group(1) if m else "?")
     link = run("iw", "dev", ad.ifname, "link").stdout
+    itype = m.group(1) if m else "?"
     if "Connected to" in link:
-        rec("FAIL", "Interface frei", "Stick ist mit einem WLAN verbunden -> Host (wpa_supplicant/Unraid-WLAN) nutzt ihn")
-    else:
-        rec("PASS", "Interface frei", "nicht mit WLAN verbunden")
+        IFACE_BUSY.append("mit einem WLAN verbunden")
+    if itype not in ("managed", "?"):
+        IFACE_BUSY.append(f"Typ {itype} (laeuft evtl. ein anderer AP/Server?)")
     addr = run("ip", "-4", "-o", "addr", "show", "dev", ad.ifname).stdout.strip()
     if addr and "169.254." not in addr:
-        rec("WARN", "IPv4 auf Interface", f"{addr.split()[3]} -> Host verwaltet das Interface evtl. (Unraid Netzwerk-Einstellungen)")
+        IFACE_BUSY.append(f"IPv4 {addr.split()[3]} (vom Host verwaltet, z. B. Unraid-Netzwerkeinstellungen)")
+    if IFACE_BUSY:
+        rec("FAIL", "Interface frei", "; ".join(IFACE_BUSY) + " -> Live-Test wird NICHT ausgefuehrt")
+    else:
+        rec("PASS", "Interface frei", "managed, nicht verbunden, keine Host-IP")
     stale = [n for n in ("ldn_mon", "ldn-tap") if os.path.exists(f"/sys/class/net/{n}")]
     if stale:
         for n in stale:
@@ -299,13 +305,24 @@ def check_files(prod_keys: str, nx1_fw: str, fw_dir: str, required: bool = False
             rec("FAIL", "SystemUpdate-Meta", "fehlt")
         else:
             rec("PASS", "SystemUpdate-Meta", f"0x{sys_meta.title_id:016x} v0x{sys_meta.version:08x} has_exfat={cat.has_exfat}")
-        tids = {k[0] for k in cat.metas_by_key}
-        if 0x040000000000084E in tids:
-            rec("INFO", "Variation", "Paket enthaelt 0x040000000000084e (Variation-12-TTS-Pakete)")
+        from validate_fw import validate
+
+        res = validate(Path(fw_dir), verify_sha256=True)
+        if res.ok:
+            rec("PASS", "Firmware-Vollstaendigkeit", f"{res.content_present}/{res.content_refs} referenzierte Content-NCAs vorhanden, Groesse + SHA-256 passend, jede .cnmt mit .cnmt.nca")
         else:
-            rec("INFO", "Variation", "Paket ohne 0x040000000000084e = Variation 11 (reicht ohne zusaetzliche TTS-Sprachen)")
-        if len(cat.files_by_id) < 290 or len(cat.metas_by_key) < 140:
-            rec("FAIL" if required else "WARN", "Firmware-Vollstaendigkeit", "weniger Dateien als erwartet (299 NCAs / 150 Metas)")
+            rec("FAIL", "Firmware-Vollstaendigkeit", f"{len(res.errors)} Fehler, z. B.: " + " | ".join(res.errors[:3]))
+        for w in res.warnings:
+            rec("WARN", "Firmware-Plausibilitaet", w)
+        if len(cat.files_by_id) != 299 or len(cat.metas_by_key) != 150:
+            rec("INFO", "Paketgroesse", f"{len(cat.files_by_id)} NCAs / {len(cat.metas_by_key)} Metas (bekanntes 23.0.1-Standardpaket: 299 / 150) - nur Plausibilitaet")
+        tids = {k[0] for k in cat.metas_by_key}
+        has84e = 0x040000000000084E in tids
+        rec("INFO", "Paketinhalt 0x040000000000084e", ("enthalten" if has84e else "nicht enthalten")
+            + " - ob eine Konsole dieses Paket anfordert, haengt von der Konsole ab und zeigt nur MODE=probe")
+        if res.submetas_absent:
+            rec("INFO", "Vom SystemUpdate gelistet, nicht im Paket",
+                ", ".join(f"0x{t:016x}" for t, _v, _ty in res.submetas_absent[:10]) + (" ..." if len(res.submetas_absent) > 10 else ""))
     except Exception as exc:  # noqa: BLE001
         rec("FAIL", "Switch-2-Firmware", str(exc))
     return sec
@@ -384,6 +401,8 @@ def main() -> int:
         rec("INFO", "Funktionstest", "uebersprungen (--skip-live)")
     elif ifname is None:
         rec("FAIL", "Funktionstest", "kein nutzbares Interface")
+    elif IFACE_BUSY:
+        rec("FAIL", "Funktionstest", "uebersprungen: Interface ist belegt (siehe 'Interface frei')")
     else:
         check_live_ap(ifname, a.channel, "ap", sec, a.hold)
         if os.path.exists("/dev/net/tun"):
@@ -396,7 +415,7 @@ def main() -> int:
     print(f"PASS={sum(1 for r in RESULTS if r[0] == 'PASS')}  WARN={len(warns)}  FAIL={len(fails)}")
     for s, n, d in fails + warns:
         print(f"  [{s}] {n}" + (f" -> {d}" if d else ""))
-    print("BEREIT fuer MODE=serve" if not fails else "NICHT BEREIT - FAIL-Punkte beheben")
+    print("Preflight ohne FAIL" if not fails else "NICHT BEREIT - FAIL-Punkte beheben")
     if a.report:
         try:
             with open(a.report, "w", encoding="utf-8") as f:
