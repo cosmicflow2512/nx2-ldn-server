@@ -1,4 +1,6 @@
-FROM python:3-slim
+# Python-Minor fest: 3.15 lief am 2026-12-12 mit MODE=check + Upstream-Selftest erfolgreich (Python 3.15.3).
+# Wechsel auf eine neue Minor-Version nur bewusst (Tag hier aendern, dann MODE=check).
+FROM python:3.15-slim
 
 LABEL org.opencontainers.image.title="nx2-ldn-server" \
       org.opencontainers.image.description="NX2 Local Updater PC_SERVER (Linux Wi-Fi LDN) as a container for Unraid" \
@@ -11,7 +13,8 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY app/requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+COPY constraints.txt /constraints.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt -c /constraints.txt
 
 COPY app/ /app/
 COPY entrypoint.sh /entrypoint.sh
@@ -30,6 +33,7 @@ ENV MODE=check \
     EXTRA_ARGS= \
     NET_ISOLATE=1 \
     IPT_BACKEND= \
+    FW_DIR= \
     PYTHONUNBUFFERED=1
 
 VOLUME ["/data"]

@@ -268,11 +268,11 @@ def check_ports() -> None:
 
 
 # ---------------------------------------------------------------- files
-def check_files(prod_keys: str, nx1_fw: str, fw_dir: str):
+def check_files(prod_keys: str, nx1_fw: str, fw_dir: str, required: bool = False):
     print("\n=== 4. Dateien (Keys / Firmware) ===")
     sec = None
     if not (prod_keys and nx1_fw):
-        rec("WARN", "Keys/NX1_FW", "nicht vorhanden -> Datei-Checks uebersprungen, Funktionstest mit Zufalls-Keys")
+        rec("FAIL" if required else "WARN", "Keys/NX1_FW", "nicht vorhanden -> Datei-Checks uebersprungen, Funktionstest mit Zufalls-Keys")
     else:
         try:
             from nx1_keys import extract_all_nx1_secrets, load_prod_keys
@@ -285,7 +285,7 @@ def check_files(prod_keys: str, nx1_fw: str, fw_dir: str):
         except Exception as exc:  # noqa: BLE001
             rec("FAIL", "Secrets aus prod.keys + NX1_FW", f"{exc} -> prod.keys passt nicht zu NX1_FW oder zu alt (Lockpick_RCM_PRO)")
     if not fw_dir:
-        rec("WARN", "Switch-2-Firmware", "nicht vorhanden -> uebersprungen")
+        rec("FAIL" if required else "WARN", "Switch-2-Firmware", "nicht vorhanden -> uebersprungen")
         return sec
     try:
         from nx2_pc_server import load_firmware_catalog
@@ -305,7 +305,7 @@ def check_files(prod_keys: str, nx1_fw: str, fw_dir: str):
         else:
             rec("INFO", "Variation", "Paket ohne 0x040000000000084e = Variation 11 (reicht ohne zusaetzliche TTS-Sprachen)")
         if len(cat.files_by_id) < 290 or len(cat.metas_by_key) < 140:
-            rec("WARN", "Firmware-Vollstaendigkeit", "weniger Dateien als erwartet (299 NCAs / 150 Metas)")
+            rec("FAIL" if required else "WARN", "Firmware-Vollstaendigkeit", "weniger Dateien als erwartet (299 NCAs / 150 Metas)")
     except Exception as exc:  # noqa: BLE001
         rec("FAIL", "Switch-2-Firmware", str(exc))
     return sec
@@ -371,13 +371,14 @@ def main() -> int:
     p.add_argument("--hold", type=float, default=5.0)
     p.add_argument("--skip-live", action="store_true")
     p.add_argument("--report", default="")
+    p.add_argument("--require-files", action="store_true", help="fehlende Keys/Firmware = FAIL statt WARN")
     a = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="        %(levelname)s %(message)s")
 
     check_environment()
     ifname = check_adapter(a.iface, a.channel)
     check_ports()
-    sec = check_files(a.prod_keys, a.nx1_fw, a.fw_dir)
+    sec = check_files(a.prod_keys, a.nx1_fw, a.fw_dir, required=a.require_files)
     fails_before_live = any(s == "FAIL" for s, _, _ in RESULTS)
     if a.skip_live:
         rec("INFO", "Funktionstest", "uebersprungen (--skip-live)")

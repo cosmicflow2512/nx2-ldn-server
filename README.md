@@ -29,7 +29,10 @@ The upstream files in `app/` are unchanged; see `app/UPSTREAM_SHA256`, which was
 └── nx2_ldn_server.log        written by the server
 ```
 
-A zip of the Switch 2 firmware (`*Switch2*Firmware*.zip`, `NX2*.zip`) is extracted once automatically into `firmwares/NX2_from_zip/` (flattened, `.cnmt` + `.nca` only).
+A zip of the Switch 2 firmware (`*Switch2*Firmware*.zip`, `NX2*.zip`) is extracted automatically and **transactionally** into `firmwares/NX2_from_zip/`:
+the files go into a hidden temporary folder first, with a CRC-32 check on every member. The folder is then validated (`.cnmt` count = `.cnmt.nca` count, upstream catalog with SHA-256, SystemUpdate meta present) and only then renamed.
+A folder without the `.complete` marker, for example from an interrupted run, is never used; it is discarded and extracted again. If the zip changes, the folder is rebuilt.
+If there are several firmware folders, nothing is guessed. Set `FW_DIR` (relative to `/data` or absolute). `FW_DIR` applies to `check`, `probe` and `serve`.
 A Switch 1 firmware zip is read directly; no extraction needed.
 
 ## Modes (`MODE`)
@@ -52,7 +55,21 @@ A Switch 1 firmware zip is read directly; no extraction needed.
 5. **Live LDN AP**, using the upstream `LdnAccessPoint` class: SET_INTERFACE AP, START_AP with CONTROL_PORT_OVER_NL80211, CCMP key, frame registration, monitor VIF next to the AP, sending LDN advertisement Action frames for `CHECK_HOLD` seconds, then teardown back to `managed`. Runs once in `ap` mode and once in `ap-tap` mode. If the keys are present it uses the real secrets, otherwise random ones. The SSID is random and hidden. The Switch 2 does not need to be switched on.
 6. If everything passes and all files are present, the upstream `--self-test` runs as well.
 
-The container exits with exit code 0 only when nothing ended in FAIL.
+The container exits with exit code 0 and `ALLES OK` only when every item passed **and** the upstream self-test ran. Missing or ambiguous keys or firmware count as FAIL.
+
+### Concurrent instances, firewall, IPv6
+
+- `check`, `probe` and `serve` take a host-wide lock: an abstract Unix socket in the shared host network namespace. The kernel releases it automatically when the container ends. A second instance aborts with exit code 4.
+- Every instance uses its own firewall chains (`NX2_<id>_IN/_OUT/_FWD`) and removes only those. Chains left over from crashed runs are removed only by the current lock holder.
+- The isolation covers IPv4 (`iptables`) and, when IPv6 is enabled in the kernel, IPv6 (`ip6tables`) with the same backend as the host. It makes no global IPv6 changes on the host.
+
+### Pinned versions
+
+The `Dockerfile` pins `python:3.15-slim`, and `constraints.txt` pins `cryptography==51.0.1`. This combination passed `MODE=check` and the upstream self-test on 2026-12-12.
+
+### Tests
+
+`sudo bash tests/run_tests.sh` runs the regression tests: ZIP handling, firmware resolution, exit codes, lock, IPv4/IPv6 firewall, and SIGTERM in `serve`. They need no stick and no Switch 2. CI runs them before every image build.
 
 ## Offline: network isolation (`NET_ISOLATE=1`, default)
 

@@ -9,34 +9,86 @@ log() { echo "[entrypoint] $*"; }
 # ---------------------------------------------------------------------------
 # Netz-Isolation (NET_ISOLATE=1, Standard): Die Switch 2 darf ueber den Stick
 # nur TCP 55555/55556 auf diesem Host erreichen. Kein Forwarding ins LAN/Internet,
-# keine anderen Host-Dienste. Eigene Ketten NX2_IN/NX2_OUT/NX2_FWD, beim Beenden
-# wieder entfernt. Gleiches iptables-Backend wie der Host (legacy oder nft).
+# keine anderen Host-Dienste. IPv4 (iptables) und IPv6 (ip6tables), gleiches
+# Backend wie der Host (legacy oder nft).
+# Jede Instanz hat eigene Ketten (NX2_<id>_IN/_OUT/_FWD) und entfernt nur diese.
+# Parallele Instanzen verhindert die Instanz-Sperre (acquire_lock); alte Ketten
+# abgestuerzter Laeufe raeumt nur der Inhaber der Sperre weg.
 # ---------------------------------------------------------------------------
+INST_ID="$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+CH_PREFIX="NX2_${INST_ID}"
 IPT=""
+IP6T=""
+V6=0
 ISO_IFACES=()
 
+acquire_lock() {
+    coproc LOCKP { exec python3 -u "${APP_DIR:-/app}/instance_lock.py"; }
+    local line=""
+    read -r -t 10 line <&"${LOCKP[0]}" || true
+    if [[ "$line" != "LOCKED" ]]; then
+        log "ABBRUCH: Eine andere nx2-ldn-server-Instanz laeuft bereits auf diesem Host (check/probe/serve teilen sich Stick und Firewall)."
+        exit 4
+    fi
+    log "Instanz-Sperre gesetzt (id=$INST_ID)."
+}
+
 pick_iptables() {
+    local be
     if [[ -n "${IPT_BACKEND:-}" ]]; then
-        IPT="iptables-${IPT_BACKEND}"
+        be="$IPT_BACKEND"
     else
         local nl nn
         nl=$(iptables-legacy -S 2>/dev/null | wc -l)
         nn=$(iptables-nft -S 2>/dev/null | wc -l)
         # Das Backend mit den meisten Regeln ist das, das der Host (Docker/libvirt) benutzt.
-        if [[ "$nl" -gt "$nn" ]]; then IPT="iptables-legacy"; else IPT="iptables-nft"; fi
+        if [[ "$nl" -gt "$nn" ]]; then be=legacy; else be=nft; fi
     fi
-    command -v "$IPT" >/dev/null 2>&1 && "$IPT" -S INPUT >/dev/null 2>&1
+    IPT="iptables-$be"
+    IP6T="ip6tables-$be"
+    command -v "$IPT" >/dev/null 2>&1 && "$IPT" -S INPUT >/dev/null 2>&1 || return 1
+    if [[ -e /proc/net/if_inet6 ]]; then
+        V6=1
+        command -v "$IP6T" >/dev/null 2>&1 && "$IP6T" -S INPUT >/dev/null 2>&1 || { log "FEHLER: IPv6 ist aktiv, aber $IP6T nicht nutzbar."; return 1; }
+    else
+        V6=0
+    fi
+    return 0
+}
+
+fw_tools() { echo "$IPT"; [[ "$V6" == "1" ]] && echo "$IP6T"; return 0; }
+
+_drop_chain() {  # $1=tool $2=chain
+    local base
+    for base in INPUT OUTPUT FORWARD; do
+        while "$1" -D "$base" -j "$2" 2>/dev/null; do :; done
+    done
+    "$1" -F "$2" 2>/dev/null
+    "$1" -X "$2" 2>/dev/null
+    return 0
 }
 
 isolate_down() {
     [[ -n "$IPT" ]] || return 0
-    local base ch
-    for base in INPUT OUTPUT FORWARD; do
-        case "$base" in INPUT) ch=NX2_IN ;; OUTPUT) ch=NX2_OUT ;; FORWARD) ch=NX2_FWD ;; esac
-        while "$IPT" -D "$base" -j "$ch" 2>/dev/null; do :; done
-        "$IPT" -F "$ch" 2>/dev/null
-        "$IPT" -X "$ch" 2>/dev/null
+    local t sfx
+    for t in $(fw_tools); do
+        for sfx in IN OUT FWD; do _drop_chain "$t" "${CH_PREFIX}_${sfx}"; done
     done
+    return 0
+}
+
+# Nur mit gehaltener Instanz-Sperre aufrufen: entfernt NX2_*-Ketten frueherer,
+# abgebrochener Laeufe (inkl. alter Namen NX2_IN/NX2_OUT/NX2_FWD).
+cleanup_stale() {
+    pick_iptables || return 0
+    local t ch n=0
+    for t in $(fw_tools); do
+        while read -r ch; do
+            [[ "$ch" == ${CH_PREFIX}_* ]] && continue
+            _drop_chain "$t" "$ch"; n=$((n+1))
+        done < <("$t" -S 2>/dev/null | awk '$1=="-N" && $2 ~ /^NX2_/ {print $2}')
+    done
+    [[ "$n" -gt 0 ]] && log "Alte Firewall-Ketten frueherer Laeufe entfernt: $n"
     return 0
 }
 
@@ -45,34 +97,39 @@ isolate_up() {
     ISO_IFACES=("$@")
     pick_iptables || { log "FEHLER: iptables nicht nutzbar (Backend ${IPT:-?})."; return 1; }
     isolate_down
-    local ch i
-    for ch in NX2_IN NX2_OUT NX2_FWD; do "$IPT" -N "$ch" || return 1; done
-    for i in "${ISO_IFACES[@]}"; do
-        "$IPT" -A NX2_IN  -i "$i" -p tcp --dport 55555 -j ACCEPT || return 1
-        "$IPT" -A NX2_IN  -i "$i" -p tcp --dport 55556 -j ACCEPT || return 1
-        "$IPT" -A NX2_IN  -i "$i" -p icmp -j ACCEPT || return 1
-        "$IPT" -A NX2_IN  -i "$i" -j DROP || return 1
-        "$IPT" -A NX2_OUT -o "$i" -p tcp --sport 55555 -j ACCEPT || return 1
-        "$IPT" -A NX2_OUT -o "$i" -p tcp --sport 55556 -j ACCEPT || return 1
-        "$IPT" -A NX2_OUT -o "$i" -p icmp -j ACCEPT || return 1
-        "$IPT" -A NX2_OUT -o "$i" -j DROP || return 1
-        "$IPT" -A NX2_FWD -i "$i" -j DROP || return 1
-        "$IPT" -A NX2_FWD -o "$i" -j DROP || return 1
+    local t i icmp IN="${CH_PREFIX}_IN" OUT="${CH_PREFIX}_OUT" FWD="${CH_PREFIX}_FWD"
+    for t in $(fw_tools); do
+        if [[ "$t" == ip6tables-* ]]; then icmp=ipv6-icmp; else icmp=icmp; fi
+        for ch in "$IN" "$OUT" "$FWD"; do "$t" -N "$ch" || return 1; done
+        for i in "${ISO_IFACES[@]}"; do
+            "$t" -A "$IN"  -i "$i" -p tcp --dport 55555 -j ACCEPT || return 1
+            "$t" -A "$IN"  -i "$i" -p tcp --dport 55556 -j ACCEPT || return 1
+            "$t" -A "$IN"  -i "$i" -p "$icmp" -j ACCEPT || return 1
+            "$t" -A "$IN"  -i "$i" -j DROP || return 1
+            "$t" -A "$OUT" -o "$i" -p tcp --sport 55555 -j ACCEPT || return 1
+            "$t" -A "$OUT" -o "$i" -p tcp --sport 55556 -j ACCEPT || return 1
+            "$t" -A "$OUT" -o "$i" -p "$icmp" -j ACCEPT || return 1
+            "$t" -A "$OUT" -o "$i" -j DROP || return 1
+            "$t" -A "$FWD" -i "$i" -j DROP || return 1
+            "$t" -A "$FWD" -o "$i" -j DROP || return 1
+        done
+        "$t" -I INPUT 1 -j "$IN"    || return 1
+        "$t" -I OUTPUT 1 -j "$OUT"  || return 1
+        "$t" -I FORWARD 1 -j "$FWD" || return 1
     done
-    "$IPT" -I INPUT 1 -j NX2_IN   || return 1
-    "$IPT" -I OUTPUT 1 -j NX2_OUT || return 1
-    "$IPT" -I FORWARD 1 -j NX2_FWD || return 1
-    log "Netz-Isolation AKTIV ($IPT) fuer ${ISO_IFACES[*]}: nur TCP 55555/55556 (+ICMP lokal) zum Host, kein Forwarding (LAN/Internet gesperrt)."
+    log "Netz-Isolation AKTIV ($IPT$([[ "$V6" == 1 ]] && echo " + $IP6T" || echo ", IPv6 im Kernel aus")) fuer ${ISO_IFACES[*]}: nur TCP 55555/55556 (+ICMP) zum Host, kein Forwarding."
 }
 
-# Prueft, ob die Regeln wirklich ganz oben in INPUT/OUTPUT/FORWARD haengen.
+# Prueft, ob die Regeln wirklich ganz oben in INPUT/OUTPUT/FORWARD haengen (IPv4 und IPv6).
 isolate_verify() {
-    local base ch
-    for base in INPUT OUTPUT FORWARD; do
-        case "$base" in INPUT) ch=NX2_IN ;; OUTPUT) ch=NX2_OUT ;; FORWARD) ch=NX2_FWD ;; esac
-        "$IPT" -S "$base" | sed -n 2p | grep -qx -- "-A $base -j $ch" || { log "FEHLER: $ch steht nicht an Position 1 in $base."; return 1; }
+    local t base sfx
+    for t in $(fw_tools); do
+        for base in INPUT OUTPUT FORWARD; do
+            case "$base" in INPUT) sfx=IN ;; OUTPUT) sfx=OUT ;; FORWARD) sfx=FWD ;; esac
+            "$t" -S "$base" | sed -n 2p | grep -qx -- "-A $base -j ${CH_PREFIX}_${sfx}" || { log "FEHLER ($t): ${CH_PREFIX}_${sfx} steht nicht an Position 1 in $base."; return 1; }
+        done
+        "$t" -S "${CH_PREFIX}_FWD" | grep -q -- "-i ${ISO_IFACES[0]} -j DROP" || { log "FEHLER ($t): Forward-DROP fuer ${ISO_IFACES[0]} fehlt."; return 1; }
     done
-    "$IPT" -S NX2_FWD | grep -q -- "-i ${ISO_IFACES[0]} -j DROP" || { log "FEHLER: Forward-DROP fuer ${ISO_IFACES[0]} fehlt."; return 1; }
     return 0
 }
 
@@ -116,90 +173,89 @@ resolve_files() {
         shopt -u nullglob nocaseglob
     fi
 
-    FW_DIR=""
-    find_fw_dirs() {
-        local out=()
-        [[ -d "$DATA/firmwares" ]] || { echo ""; return; }
-        for d in "$DATA"/firmwares/*/; do
-            [[ -d "$d" ]] || continue
-            ls "$d"*.cnmt >/dev/null 2>&1 && out+=("${d%/}")
-        done
-        printf '%s\n' "${out[@]}"
-    }
-    mapfile -t candidates < <(find_fw_dirs | sed '/^$/d')
-    if [[ "${#candidates[@]}" -eq 0 ]]; then
+    NX2_DIR=""
+    if [[ "$EXTRA_ARGS" == *"--fw-dir"* ]]; then
+        log "FEHLER: --fw-dir bitte nicht in EXTRA_ARGS, sondern als Variable FW_DIR setzen (gilt dann fuer alle Modi)."
+        return 1
+    fi
+    if [[ -n "${FW_DIR:-}" ]]; then
+        local d="$FW_DIR"
+        [[ "$d" == /* ]] || d="$DATA/$d"
+        if [[ -d "$d" ]] && ls "$d"/*.cnmt >/dev/null 2>&1; then
+            NX2_DIR="$d"
+        else
+            log "FEHLER: FW_DIR=$FW_DIR existiert nicht oder enthaelt keine .cnmt-Dateien."
+        fi
+    else
+        find_fw_dirs() {
+            local d
+            [[ -d "$DATA/firmwares" ]] || return 0
+            for d in "$DATA"/firmwares/*/; do
+                [[ -d "$d" ]] || continue
+                d="${d%/}"
+                # Automatisch entpackte Ordner zaehlen nur mit .complete-Marker.
+                [[ "$(basename "$d")" == "NX2_from_zip" && ! -f "$d/.complete" ]] && continue
+                ls "$d"/*.cnmt >/dev/null 2>&1 && echo "$d"
+            done
+        }
         local nx2zip=""
         shopt -s nullglob nocaseglob
         for f in "$DATA"/*switch2*firmware*.zip "$DATA"/*nx2*firmware*.zip "$DATA"/NX2*.zip; do nx2zip="$f"; break; done
         shopt -u nullglob nocaseglob
+        mapfile -t candidates < <(find_fw_dirs)
+        # ZIP vorhanden und noch kein (vollstaendiger, zum ZIP passender) NX2_from_zip -> transaktional entpacken
         if [[ -n "$nx2zip" ]]; then
-            log "Switch-2-Firmware-ZIP gefunden: $(basename "$nx2zip") -> entpacke nach $DATA/firmwares/NX2_from_zip (einmalig)"
-            python3 - "$nx2zip" "$DATA/firmwares/NX2_from_zip" <<'PY'
-import sys, zipfile, os, shutil
-src, dst = sys.argv[1], sys.argv[2]
-os.makedirs(dst, exist_ok=True)
-n = 0
-with zipfile.ZipFile(src) as zf:
-    for info in zf.infolist():
-        if info.is_dir():
-            continue
-        name = os.path.basename(info.filename)
-        if not (name.endswith(".nca") or name.endswith(".cnmt")):
-            continue
-        target = os.path.join(dst, name)
-        if os.path.exists(target) and os.path.getsize(target) == info.file_size:
-            continue
-        with zf.open(info) as fi, open(target + ".part", "wb") as fo:
-            shutil.copyfileobj(fi, fo, 1 << 20)
-        os.replace(target + ".part", target)
-        n += 1
-files = os.listdir(dst)
-print(f"[entrypoint] entpackt: {n} neu | im Ordner: {sum(f.endswith('.cnmt') and not f.endswith('.cnmt.nca') for f in files)} .cnmt, "
-      f"{sum(f.endswith('.cnmt.nca') for f in files)} .cnmt.nca, {sum(f.endswith('.nca') and not f.endswith('.cnmt.nca') for f in files)} .nca")
-PY
-            mapfile -t candidates < <(find_fw_dirs | sed '/^$/d')
-            [[ "${#candidates[@]}" -eq 0 ]] && log "ZIP enthaelt keine .cnmt-Dateien -> Switch-2-Firmware unvollstaendig (erwartet 150 .cnmt + 150 .cnmt.nca + 149 .nca)"
+            local only_zipdir=1 c
+            for c in "${candidates[@]}"; do [[ "$(basename "$c")" != "NX2_from_zip" ]] && only_zipdir=0; done
+            if [[ "$only_zipdir" == 1 ]]; then
+                log "Switch-2-Firmware-ZIP: $(basename "$nx2zip") -> pruefe/entpacke nach $DATA/firmwares/NX2_from_zip"
+                python3 "${APP_DIR:-/app}/extract_fw.py" "$nx2zip" "$DATA/firmwares/NX2_from_zip" || log "FEHLER: Entpacken fehlgeschlagen -> keine Switch-2-Firmware."
+                mapfile -t candidates < <(find_fw_dirs)
+            fi
         fi
-    fi
-    if [[ "${#candidates[@]}" -eq 1 ]]; then
-        FW_DIR="${candidates[0]}"
-    elif [[ "${#candidates[@]}" -gt 1 ]]; then
-        log "Mehrere Firmware-Ordner in $DATA/firmwares gefunden: ${candidates[*]}"
-        log "Lass nur einen Ordner liegen oder setze EXTRA_ARGS=--fw-dir /data/firmwares/<ordner>."
+        if [[ "${#candidates[@]}" -eq 1 ]]; then
+            NX2_DIR="${candidates[0]}"
+        elif [[ "${#candidates[@]}" -gt 1 ]]; then
+            log "FEHLER: Mehrere Firmware-Ordner gefunden: ${candidates[*]}"
+            log "Setze die Variable FW_DIR (z. B. FW_DIR=firmwares/NX2_23_0_1) oder lass nur einen Ordner liegen."
+        fi
     fi
 
     local missing=0
     [[ -n "$PROD_KEYS" ]] || { log "FEHLT: $DATA/prod.keys"; missing=1; }
     [[ -n "$NX1_FW" ]]    || { log "FEHLT: Switch-1-Firmware ($DATA/NX1_FW/, NX1_FW.zip, *Switch1*Firmware*.zip oder Firmware*.zip)"; missing=1; }
-    if [[ -z "$FW_DIR" && "$EXTRA_ARGS" != *"--fw-dir"* ]]; then
-        log "FEHLT: Switch-2-Firmware ($DATA/firmwares/<ordner>/ oder *Switch2*Firmware*.zip)"
-        missing=1
-    fi
+    [[ -n "$NX2_DIR" ]]   || { log "FEHLT: Switch-2-Firmware ($DATA/firmwares/<ordner>/, *Switch2*Firmware*.zip oder FW_DIR)"; missing=1; }
     return "$missing"
 }
 
 build_args() {
     ARGS=(--prod-keys "$PROD_KEYS" --nx1-fw "$NX1_FW" --log-file "$DATA/nx2_ldn_server.log")
-    [[ -n "$FW_DIR" ]] && ARGS+=(--fw-dir "$FW_DIR")
+    ARGS+=(--fw-dir "$NX2_DIR")
 }
+
+# Fuer tests/run_tests.sh: nur Funktionen laden.
+[[ "${ENTRYPOINT_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
 
 check_env
 
 case "${MODE}" in
     check)
         log "MODE=check -> kompletter Vorab-Test (Umgebung, Treiber, Stick, Kanal, Ports, Dateien, LDN-AP live). Die Switch 2 wird NICHT kontaktiert."
-        resolve_files || true
-        log "Dateien: prod.keys=${PROD_KEYS:-FEHLT} | NX1=${NX1_FW:-FEHLT} | NX2=${FW_DIR:-FEHLT}"
-        CHK=(--iface "$IFACE" --channel "$CHANNEL" --hold "${CHECK_HOLD:-5}" --report "$DATA/preflight_report.txt")
+        acquire_lock
+        cleanup_stale
+        files_ok=1
+        resolve_files || files_ok=0
+        log "Dateien: prod.keys=${PROD_KEYS:-FEHLT} | NX1=${NX1_FW:-FEHLT} | NX2=${NX2_DIR:-FEHLT}"
+        CHK=(--iface "$IFACE" --channel "$CHANNEL" --hold "${CHECK_HOLD:-5}" --report "$DATA/preflight_report.txt" --require-files)
         [[ -n "$PROD_KEYS" ]] && CHK+=(--prod-keys "$PROD_KEYS")
         [[ -n "$NX1_FW" ]]    && CHK+=(--nx1-fw "$NX1_FW")
-        [[ -n "$FW_DIR" ]]    && CHK+=(--fw-dir "$FW_DIR")
+        [[ -n "$NX2_DIR" ]]   && CHK+=(--fw-dir "$NX2_DIR")
         python3 "${APP_DIR:-/app}/preflight.py" "${CHK[@]}"
         rc=$?
         if [[ "${NET_ISOLATE:-1}" == "1" ]]; then
-            # Gleiche Regeln wie bei serve kurz setzen, pruefen, wieder entfernen.
+            # Gleiche Regeln wie bei serve kurz setzen, pruefen, wieder entfernen (eigene Ketten dieser Instanz).
             if isolate_up nx2-check-dummy && isolate_verify; then
-                log "PASS Netz-Isolation: $IPT funktioniert (Forward-DROP + nur 55555/55556 zum Host)."
+                log "PASS Netz-Isolation: $IPT$([[ "$V6" == 1 ]] && echo " + $IP6T") funktioniert (Forward-DROP + nur 55555/55556 zum Host)."
             else
                 log "FAIL Netz-Isolation: Regeln lassen sich nicht setzen -> MODE=serve wuerde abbrechen."
                 rc=1
@@ -209,14 +265,23 @@ case "${MODE}" in
         else
             log "WARN Netz-Isolation deaktiviert (NET_ISOLATE=0)."
         fi
-        if [[ "$rc" -eq 0 && -n "$PROD_KEYS" && -n "$NX1_FW" && -n "$FW_DIR" ]]; then
+        selftest_ok=0
+        if [[ "$files_ok" -ne 1 ]]; then
+            log "FAIL Pflichtdateien: prod.keys, Switch-1- und Switch-2-Firmware muessen eindeutig vorhanden sein."
+            rc=1
+        elif [[ "$rc" -eq 0 ]]; then
             log "Vorab-Test OK -> zusaetzlich Upstream-Selftest (Keys, Katalog, LDN-Krypto, LCS+nim E2E lokal)"
-            python3 "$APP" --self-test --prod-keys "$PROD_KEYS" --nx1-fw "$NX1_FW" --fw-dir "$FW_DIR" --no-log-file
-            rc=$?
-            [[ "$rc" -eq 0 ]] && log "Upstream-Selftest PASS" || log "Upstream-Selftest FAIL (rc=$rc)"
+            python3 "$APP" --self-test --prod-keys "$PROD_KEYS" --nx1-fw "$NX1_FW" --fw-dir "$NX2_DIR" --no-log-file
+            src=$?
+            if [[ "$src" -eq 0 ]]; then selftest_ok=1; log "Upstream-Selftest PASS"; else rc="$src"; log "Upstream-Selftest FAIL (rc=$src)"; fi
         fi
+        [[ "$rc" -eq 0 && "$selftest_ok" -ne 1 ]] && { log "FAIL: Upstream-Selftest wurde nicht ausgefuehrt."; rc=1; }
         log "Report: $DATA/preflight_report.txt"
-        [[ "$rc" -eq 0 ]] && log "ALLES OK -> MODE=serve setzen und Container neu starten." || log "NICHT BEREIT (rc=$rc)."
+        if [[ "$rc" -eq 0 ]]; then
+            log "ALLES OK -> naechster Schritt MODE=probe (Variation pruefen) oder MODE=serve."
+        else
+            log "NICHT BEREIT (rc=$rc)."
+        fi
         exit "$rc"
         ;;
     list)
@@ -240,8 +305,10 @@ case "${MODE}" in
         else
             log "MODE=serve -> LDN-Server starten"
         fi
+        acquire_lock
+        cleanup_stale
         resolve_files || exit 2
-        log "Dateien: prod.keys=$PROD_KEYS | NX1=$NX1_FW | NX2=$FW_DIR"
+        log "Dateien: prod.keys=$PROD_KEYS | NX1=$NX1_FW | NX2=$NX2_DIR"
         SERVE_IFACE="$IFACE"
         if [[ "$SERVE_IFACE" == "auto" ]]; then
             SERVE_IFACE="$(python3 "$APP" --detect-iface)" || { log "FEHLER: kein passender WLAN-Stick gefunden (MODE=list zeigt Details)."; exit 2; }

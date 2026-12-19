@@ -1,0 +1,3 @@
+# Versionen, mit denen MODE=check + Upstream-Selftest am 2026-12-12 auf Unraid erfolgreich lief.
+# Updates nur bewusst: Version hier anheben, Image bauen, MODE=check laufen lassen.
+cryptography==51.0.1
