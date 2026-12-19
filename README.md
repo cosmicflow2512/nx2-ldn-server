@@ -32,7 +32,7 @@ The upstream files in `app/` are unchanged; see `app/UPSTREAM_SHA256`, which was
 A zip of the Switch 2 firmware (`*Switch2*Firmware*.zip`, `NX2*.zip`) is extracted automatically and **transactionally** into `firmwares/NX2_from_zip/`:
 the files go into a hidden temporary folder first, with a CRC-32 check on every member. The folder is then validated (`.cnmt` count = `.cnmt.nca` count, upstream catalog with SHA-256, SystemUpdate meta present) and only then renamed.
 A folder without the `.complete` marker, for example from an interrupted run, is never used; it is discarded and extracted again. If the zip changes, the folder is rebuilt.
-The SHA-256 for the marker and the extraction come from the **same open file**. If the zip changes during processing, or is replaced by another file (e.g. while it is still being copied to the share), the run aborts and no marker is written.
+The SHA-256 for the marker and the extraction come from the **same open file**. If the zip changes during processing, or is replaced by another file (e.g. while it is still being copied to the share), the run aborts and no marker is written. The same applies to the cache check: before a cache hit is accepted, the script checks that the path still points to the file it hashed.
 A SystemUpdate CNMT whose sub-meta table is truncated counts as broken (FAIL). Sub-metas that are listed but missing locally, in an otherwise valid table, remain INFO.
 If there are several firmware folders, nothing is guessed. Set `FW_DIR` (relative to `/data` or absolute). `FW_DIR` applies to `check`, `probe` and `serve`.
 A Switch 1 firmware zip is read directly; no extraction needed.
@@ -55,7 +55,7 @@ A Switch 1 firmware zip is read directly; no extraction needed.
    **Interface free?** (`app/iface_state.py`, fail-safe) is accepted only if all three hold:
    - `iw dev … info` succeeds and reports exactly `type managed`
    - `iw dev … link` reports `Not connected`
-   - no address of its own is a host address: every IPv4 outside 169.254/16 and every IPv6 that is not `fe80::/10` counts
+   - no address of its own is a host address: every IPv4 outside 169.254/16 and every IPv6 that is not `fe80::/10` counts. The addresses come from `ip -j addr` (structured JSON). An empty list is fine; unreadable output counts as "unclear".
 
    A failed command or unreadable output counts as "unclear". The result is a FAIL, and the live test is skipped. `probe` and `serve` run the same check **immediately before the AP starts**; if it fails, they exit with code 5.
 3. **Ports:** TCP 55555/55556 are free.
@@ -72,6 +72,21 @@ The container exits with exit code 0 and `ALLES OK` only when every item passed 
 - `check`, `probe` and `serve` take a host-wide lock: an abstract Unix socket in the shared host network namespace. The kernel releases it automatically when the container ends. A second instance aborts with exit code 4.
 - Every instance uses its own firewall chains (`NX2_<id>_IN/_OUT/_FWD`) and removes only those. Chains left over from crashed runs are removed only by the current lock holder.
 - The isolation covers IPv4 (`iptables`) and, when IPv6 is enabled in the kernel, IPv6 (`ip6tables`) with the same backend as the host. It makes no global IPv6 changes on the host.
+
+### `EXTRA_ARGS`: managed options are not allowed
+
+The interface that is checked and firewalled, the validated firmware, keys, channel, mode and carrier must be exactly what the server uses.
+`app/args_guard.py` therefore parses `EXTRA_ARGS` with the **real upstream parser** and detects every spelling: `--iface wlan1`, `--iface=wlan1`, abbreviations such as `--if wlan1`, and also the default value written out explicitly.
+Not allowed in `EXTRA_ARGS`:
+- `--iface`, `--channel`, `--mode`, `--fw-dir`, `--prod-keys`, `--nx1-fw`
+- `--carrier-tid`, `--carrier-ver`, `--has-exfat`, `--dry-run`, `-v`
+- `--log-file`, `--no-log-file`, `--no-hash-verify`
+- `--list-ifaces`, `--detect-iface`, `--self-test`
+- unknown options
+
+Any of these gives exit code 2 **before** the AP starts. The guard also checks that the effective final argument list matches the checked values.
+Allowed are, for example, `--manual`, `--nickname`, `--sniff-diag`, `--version`.
+`EXTRA_ARGS` is split on whitespace only, with no glob expansion.
 
 ### Limitation: upstream self-test
 
@@ -135,8 +150,10 @@ It stops before the first real firmware file or at `UpdateProgress`. Before star
 | `PROBE_MISSING_CONTENT` | 11 | A requested content is missing from the package. |
 | `PROBE_INCONCLUSIVE` | 12 | Session ended before a meaningful result: disconnect, Exit, UpdateProgress or firmware file **without prior meta requests**, no client. Also when a meta was only present **in a different version** (upstream fallback: same title ID and type). The mismatch is recorded in the report under `version_mismatches`. |
 | `PROBE_SESSION_ERROR` | 13 | Protocol or session error. |
+| `PROBE_REPORT_ERROR` | 14 | The report could not be written: either `RUNNING` already fails, in which case the probe does not start at all, or the final result fails, in which case the result is only in the log. A status of `ABORTED` with exit code 0 cannot occur; it becomes 14. |
 
-Other exit codes: 1 general, 2 configuration (files/stick), 3 firewall, 4 another instance is running, 5 Wi-Fi interface busy or state unclear.
+Other exit codes: 1 general, 2 configuration (files/stick/conflicting `EXTRA_ARGS`), 3 firewall, 4 another instance is running, 5 Wi-Fi interface busy or state unclear.
+Leftover `probe_report.json.tmp-*` files from interrupted writes are removed at the next start, while the lock is held.
 The report `/data/probe_report.json` is written **atomically** (temp file plus `rename`) and belongs to exactly one run: `run_id`, `started_at`, `status`.
 `status` is `RUNNING` (written immediately after the lock is taken), `FINISHED` (result from the probe process), `START_ERROR` (error before the probe server, e.g. files, stick, firewall) or `ABORTED`. An old `PROBE_OK` therefore cannot survive a new run that fails.
 It also contains: result, exit code, reason, firmware folder and version, number of requested metas, requested and missing title IDs, version mismatches, and where the probe stopped.

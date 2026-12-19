@@ -34,5 +34,5 @@
   <Config Name="LDN_MODE" Target="LDN_MODE" Default="ap|ap-tap" Mode="" Description="ap (Standard) oder ap-tap (Fallback, wenn die Switch 2 nach AUTHORIZED haengt)" Type="Variable" Display="advanced" Required="false" Mask="false">ap</Config>
   <Config Name="CHANNEL" Target="CHANNEL" Default="1" Mode="" Description="LDN-Kanal" Type="Variable" Display="advanced" Required="false" Mask="false">1</Config>
   <Config Name="HAS_EXFAT" Target="HAS_EXFAT" Default="" Mode="" Description="Leer = aus Firmware ableiten. 0 oder 1 erzwingen" Type="Variable" Display="advanced" Required="false" Mask="false"/>
-  <Config Name="EXTRA_ARGS" Target="EXTRA_ARGS" Default="" Mode="" Description="Weitere Argumente fuer nx2_ldn_server.py, z. B. --manual (Firmware-Ordner nicht hier, sondern ueber FW_DIR)" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="EXTRA_ARGS" Target="EXTRA_ARGS" Default="" Mode="" Description="Nur nicht verwaltete Optionen, z. B. --manual, --nickname X. Interface, Firmware, Keys, Kanal, Modus, Carrier, Logging und Hash-Pruefung sind verwaltet und hier verboten (Exit 2)." Type="Variable" Display="advanced" Required="false" Mask="false"/>
 </Container>

@@ -17,6 +17,8 @@ MKFW="python3 $ROOT/tests/mkfw.py"
 STUB="$T/app"; mkdir -p "$STUB"
 cp "$ROOT"/app/{extract_fw.py,validate_fw.py,instance_lock.py,serve_watch.py,nx2_probe.py,preflight.py,nx2_pc_server.py,nx1_keys.py,ldn_nl80211.py,lcs_host.py,iface_state.py} "$STUB/"
 cp "$ROOT/tests/stub_ldn_server.py" "$STUB/nx2_ldn_server.py"
+cp "$ROOT/app/nx2_ldn_server.py" "$STUB/nx2_ldn_server_upstream.py"
+cp "$ROOT/app/args_guard.py" "$STUB/"
 mkdir -p "$T/stubpf"; cp "$STUB"/* "$T/stubpf/"
 # App-Dir mit "freiem" Interface fuer Ablaeufe ueber den Entrypoint (kein echter Stick im Test)
 FREE="$T/appfree"; mkdir -p "$FREE"; cp "$STUB"/* "$FREE/"
@@ -112,6 +114,24 @@ PY
 )
 check "ZIP waehrend der Validierung ersetzt -> rc=1, kein Marker" '[[ $(tail -1 <<<"$out") == "RC 1" && ! -e $D/fw/NX2_from_zip/.complete ]] && grep -q "ersetzt" <<<"$out"'
 
+D="$T/x4"; mkdir -p "$D"; zipdir "$T/v/ok" "$D/A.zip"; $MKFW "$T/v/seven" --titles 6; zipdir "$T/v/seven" "$D/B.zip"
+$X "$D/A.zip" "$D/fw/NX2_from_zip" >/dev/null
+out=$(python3 - "$STUB" "$D" <<'PY'
+import os, sys
+sys.path.insert(0, sys.argv[1]); d = sys.argv[2]
+import extract_fw as E
+real = E._hash_fileobj
+def swapping(f):
+    h = real(f)
+    os.replace(f"{d}/B.zip", f"{d}/A.zip")     # waehrend der Cache-Pruefung ersetzt
+    return h
+E._hash_fileobj = swapping
+sys.argv = ["extract_fw.py", f"{d}/A.zip", f"{d}/fw/NX2_from_zip"]
+print("RC", E.main())
+PY
+)
+check "ZIP-Wechsel waehrend positivem Cache-Treffer -> rc=1, kein 'nichts zu tun'" '[[ $(tail -1 <<<"$out") == "RC 1" ]] && ! grep -q "nichts zu tun" <<<"$out"'
+
 # ---------------------------------------------------------------- iface_state.py
 echo "== iface_state.py (Interface frei? ausfallsicher)"
 ifs() {  # $1=python dict of fake outputs -> prints reasons count
@@ -128,14 +148,29 @@ print(len(r))
 PY
 }
 FREEI='"info":(0,"Interface wlan0\n\ttype managed\n"),"link":(0,"Not connected.\n")'
-check "managed, nicht verbunden, nur fe80 -> frei" '[[ $(ifs "{$FREEI,\"addr\":(0,\"3: wlan0 inet6 fe80::1/64 scope link\")}") == 0 ]]'
-check "unbekannter Typ -> belegt/unklar" '[[ $(ifs "{\"info\":(0,\"Interface wlan0\"),\"link\":(0,\"Not connected.\")}") -ge 1 ]]'
-check "Typ AP -> belegt" '[[ $(ifs "{\"info\":(0,\"type AP\"),\"link\":(0,\"Not connected.\")}") -ge 1 ]]'
-check "iw dev info fehlgeschlagen -> unklar" '[[ $(ifs "{\"info\":(1,\"\"),\"link\":(0,\"Not connected.\")}") -ge 1 ]]'
-check "iw dev link fehlgeschlagen -> unklar" '[[ $(ifs "{\"info\":(0,\"type managed\"),\"link\":(1,\"\")}") -ge 1 ]]'
+J() { printf '(0,%s)' "$(python3 -c 'import json,sys;print(repr(json.dumps([{"ifname":"wlan0","addr_info":[{"local":a} for a in sys.argv[1:]]}])))' "$@")"; }
+check "managed, nicht verbunden, nur fe80 -> frei" '[[ $(ifs "{$FREEI,\"addr\":$(J fe80::1)}") == 0 ]]'
+check "keine Adressen (leere Liste) -> frei" '[[ $(ifs "{$FREEI,\"addr\":$(J)}") == 0 ]]'
+check "unbekannter Typ -> belegt/unklar" '[[ $(ifs "{\"info\":(0,\"Interface wlan0\"),\"link\":(0,\"Not connected.\"),\"addr\":$(J)}") -ge 1 ]]'
+check "Typ AP -> belegt" '[[ $(ifs "{\"info\":(0,\"type AP\"),\"link\":(0,\"Not connected.\"),\"addr\":$(J)}") -ge 1 ]]'
+check "iw dev info fehlgeschlagen -> unklar" '[[ $(ifs "{\"info\":(1,\"\"),\"link\":(0,\"Not connected.\"),\"addr\":$(J)}") -ge 1 ]]'
+check "iw dev link fehlgeschlagen -> unklar" '[[ $(ifs "{\"info\":(0,\"type managed\"),\"link\":(1,\"\"),\"addr\":$(J)}") -ge 1 ]]'
 check "ip addr fehlgeschlagen -> unklar" '[[ $(ifs "{$FREEI,\"addr\":(1,\"\")}") -ge 1 ]]'
-check "169.254.x + 192.168.x gleichzeitig -> belegt" '[[ $(ifs "{$FREEI,\"addr\":(0,\"3: wlan0 inet 169.254.1.1/16\n3: wlan0 inet 192.168.3.4/24\")}") -ge 1 ]]'
-check "globale IPv6 -> belegt" '[[ $(ifs "{$FREEI,\"addr\":(0,\"3: wlan0 inet6 2001:db8::5/64 scope global\")}") -ge 1 ]]'
+check "ip addr erfolgreich, aber unlesbare Ausgabe -> unklar" '[[ $(ifs "{$FREEI,\"addr\":(0,\"3: wlan0    inet \")}") -ge 1 ]]'
+NOADDR=$(printf '(0,%s)' "$(python3 -c 'import json;print(repr(json.dumps([{"ifname":"wlan0","addr_info":[{"family":"inet"}]}])))')")
+check "ip addr erfolgreich, Eintrag ohne Adresse -> unklar" '[[ $(ifs "{$FREEI,\"addr\":$NOADDR}") -ge 1 ]]'
+check "169.254.x + 192.168.x gleichzeitig -> belegt" '[[ $(ifs "{$FREEI,\"addr\":$(J 169.254.1.1 192.168.3.4)}") -ge 1 ]]'
+check "globale IPv6 -> belegt" '[[ $(ifs "{$FREEI,\"addr\":$(J 2001:db8::5)}") -ge 1 ]]'
+
+# ---------------------------------------------------------------- args_guard.py
+echo "== args_guard.py (verwaltete Optionen in EXTRA_ARGS)"
+ag() { EXTRA_ARGS="$1" python3 "$STUB/args_guard.py" --expect iface=wlan0 fw_dir=/d/fw channel=1 mode=ap -- \
+       --prod-keys /k --nx1-fw /n --log-file /l --fw-dir /d/fw --iface wlan0 --channel 1 --mode ap >/dev/null 2>&1; echo $?; }
+check "EXTRA_ARGS leer -> ok" '[[ $(ag "") == 0 ]]'
+check "harmlose Option (--manual) -> ok" '[[ $(ag "--manual") == 0 ]]'
+for x in "--iface wlan1" "--if wlan1" "--iface=wlan1" "--iface wlan0" "--fw-dir /x" "--fw /x" "--chan 6" "--prod-keys /y" "--no-hash-verify" "--self-test" "--bogus"; do
+    check "EXTRA_ARGS '$x' -> Konfigurationsfehler" '[[ $(ag "$x") == 2 ]]'
+done
 
 # ---------------------------------------------------------------- resolve_files
 echo "== resolve_files (entrypoint.sh)"
@@ -260,6 +295,59 @@ check "belegtes/unklares Interface unmittelbar vor probe -> Exit 5, kein AP-Star
 check "  Report: START_ERROR mit Grund WLAN-Interface" 'python3 -c "import json;d=json.load(open(\"$D/probe_report.json\"));assert d[\"status\"]==\"START_ERROR\" and \"WLAN\" in d[\"reason\"]"'
 envp "$D" "$STUB" serve; rc=$?
 check "belegtes/unklares Interface unmittelbar vor serve -> Exit 5" '[[ $rc -eq 5 ]] && ! grep -q "LDN AP LIVE" "$T/ep.log"'
+
+echo "== Probe-Report: Schreibfehler, Absturz, Reste"
+D="$T/pr3"; mkbase "$D"; mkdir -p "$D/firmwares"; cp -r "$T/v/ok" "$D/firmwares/A"
+mkdir "$D/probe_report.json"                       # Report-Pfad nicht als Datei schreibbar
+envp "$D" "$FREE" probe "[$SU,$SUB,[\"progress\",1]]"; rc=$?
+check "RUNNING nicht schreibbar -> Exit 14, Probe startet nicht" '[[ $rc -eq 14 ]] && ! grep -q "LDN AP LIVE" "$T/ep.log"'
+rmdir "$D/probe_report.json"
+out=$(cd "$T" && PROBE_REPORT="$T/rep_fail.json" python3 - "$STUB" <<'PY'
+import sys, os; sys.path.insert(0, sys.argv[1])
+import nx2_probe as P
+P.os.replace = lambda *a: (_ for _ in ()).throw(OSError("simulierter replace-Fehler"))
+P.threading.Timer = lambda *a, **k: type("T", (), {"start": lambda s: None})()
+P._result("PROBE_OK", "test", ["x"])
+print("CODE", P.STATE["code"], P.STATE["result"], "tmp_left=" + str(any(n.startswith("rep_fail.json.tmp") for n in os.listdir("."))))
+PY
+)
+check "abschliessender os.replace-Fehler -> PROBE_REPORT_ERROR (14), keine tmp-Reste" '[[ $(tail -1 <<<"$out") == "CODE 14 PROBE_REPORT_ERROR tmp_left=False" ]]'
+# SIGKILL waehrend des JSON-Schreibens
+R="$T/kill"; mkdir -p "$R"
+echo '{"run_id":"r1","status":"RUNNING"}' > "$R/probe_report.json"
+( cd "$R" && PROBE_REPORT="$R/probe_report.json" PROBE_RUN_ID=r1 python3 - "$STUB" <<'PY'
+import sys, os, signal; sys.path.insert(0, sys.argv[1])
+import nx2_probe as P
+from pathlib import Path
+def half(self, data, encoding=None):
+    with open(self, "w") as f:
+        f.write(data[: len(data) // 2]); f.flush()
+    os.kill(os.getpid(), signal.SIGKILL)
+Path.write_text = half
+P._result("PROBE_OK", "test", ["x"])
+PY
+) ; krc=$?
+check "SIGKILL waehrend Schreiben: Prozess rc=137" '[[ $krc -eq 137 ]]'
+check "  Haupt-Report bleibt gueltiges JSON (RUNNING), tmp-Datei liegt daneben" 'python3 -c "import json;assert json.load(open(\"$R/probe_report.json\"))[\"status\"]==\"RUNNING\"" && ls "$R" | grep -q "probe_report.json.tmp-"'
+out=$( (export ENTRYPOINT_SOURCE_ONLY=1 APP_DIR="$STUB" MODE=probe PROBE_REPORT="$R/probe_report.json" PROBE_RUN_ID=r1 LOCK_HELD=1 RUNNING_WRITTEN=1 PROBE_LAUNCHED=1
+         bash -c "source $ROOT/entrypoint.sh; on_exit 137"); echo "rc=$?")
+check "  EXIT-Trap danach: ABORTED mit Exit 137" 'python3 -c "import json;d=json.load(open(\"$R/probe_report.json\"));assert d[\"status\"]==\"ABORTED\" and d[\"exit_code\"]==137"'
+echo '{"run_id":"r2","status":"RUNNING"}' > "$R/probe_report.json"
+out=$( (export ENTRYPOINT_SOURCE_ONLY=1 APP_DIR="$STUB" MODE=probe PROBE_REPORT="$R/probe_report.json" PROBE_RUN_ID=r2 LOCK_HELD=1 RUNNING_WRITTEN=1 PROBE_LAUNCHED=1
+         bash -c "source $ROOT/entrypoint.sh; on_exit 0"); echo "rc=$?")
+check "RUNNING bei rc=0 -> kein 'ABORTED mit 0': Exit 14 + Report 14" '[[ $(tail -1 <<<"$out") == rc=14 ]] && python3 -c "import json;d=json.load(open(\"$R/probe_report.json\"));assert d[\"status\"]==\"ABORTED\" and d[\"exit_code\"]==14"'
+D="$T/pr4"; mkbase "$D"; touch "$D/probe_report.json.tmp-999"
+envp "$D" "$STUB" probe
+check "verwaiste tmp-Report-Dateien beim naechsten Start (unter Sperre) entfernt" '! ls "$D" | grep -q "probe_report.json.tmp-"'
+D="$T/pr5"; mkbase "$D"; mkdir -p "$D/firmwares"; cp -r "$T/v/ok" "$D/firmwares/A"
+EXTRA_ARGS_SAVE=1; envx() { env DATA_DIR="$1" APP_DIR="$FREE" NET_ISOLATE=0 IFACE=auto CHANNEL=1 LDN_MODE=ap EXTRA_ARGS="$2" CARRIER_TID="" CARRIER_VER="" \
+         HAS_EXFAT="" DRY_RUN=0 VERBOSE=0 FW_DIR="" MODE="$3" PROBE_SCENARIO="[$SU,$SUB,[\"progress\",1]]" STUB_RX="$T/rx" bash "$ROOT/entrypoint.sh" > "$T/ep.log" 2>&1; }
+envx "$D" "--if wlan9" serve; rc=$?
+check "serve mit widerspruechlichem Interface in EXTRA_ARGS -> Exit 2 vor AP-Start" '[[ $rc -eq 2 ]] && grep -q "Konfiguration widerspruechlich" "$T/ep.log" && ! grep -q "LDN AP LIVE" "$T/ep.log"'
+envx "$D" "--iface=wlan9" probe; rc=$?
+check "probe mit --iface=... in EXTRA_ARGS -> Exit 2, Report START_ERROR" '[[ $rc -eq 2 ]] && python3 -c "import json;d=json.load(open(\"$D/probe_report.json\"));assert d[\"status\"]==\"START_ERROR\" and \"EXTRA_ARGS\" in d[\"reason\"]"'
+envx "$D" "--manual" probe; rc=$?
+check "probe mit harmloser EXTRA_ARGS-Option laeuft normal (Exit 0)" '[[ $rc -eq 0 ]]'
 
 # ---------------------------------------------------------------- instance lock
 echo "== Instanz-Sperre"

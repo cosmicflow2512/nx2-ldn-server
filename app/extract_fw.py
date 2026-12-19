@@ -67,7 +67,18 @@ def is_complete(target: Path, src: Path | None) -> bool:
         data = json.loads(m.read_text())
     except (OSError, ValueError):
         return False
-    return all(data.get(k) == v for k, v in zip_id(src).items())
+    # Hash aus derselben geoeffneten Datei; danach pruefen, dass der Pfad noch genau diese Datei ist.
+    with src.open("rb") as f:
+        st0 = os.fstat(f.fileno())
+        ident = {"zip": src.name, "size": st0.st_size, "sha256": _hash_fileobj(f)}
+        changed = _same_source(f, src, st0)
+    if changed:
+        raise SourceChanged(changed)
+    return all(data.get(k) == v for k, v in ident.items())
+
+
+class SourceChanged(RuntimeError):
+    pass
 
 
 def swap_in(tmp: Path, target: Path) -> None:
@@ -99,7 +110,12 @@ def main() -> int:
         return 2
     src, target = Path(sys.argv[1]), Path(sys.argv[2])
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists() and is_complete(target, src):
+    try:
+        cached = target.exists() and is_complete(target, src)
+    except SourceChanged as exc:
+        log(f"FEHLER: {exc} (waehrend der Cache-Pruefung) -> Lauf abgebrochen, bitte nach Ende des Kopierens neu starten")
+        return 1
+    if cached:
         log(f"{target.name} ist vollstaendig und passt zu {src.name} -> nichts zu tun")
         return 0
 

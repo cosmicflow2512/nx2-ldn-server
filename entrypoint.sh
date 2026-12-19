@@ -6,6 +6,9 @@ APP="${APP_DIR:-/app}/nx2_ldn_server.py"
 
 log() { echo "[entrypoint] $*"; }
 
+# EXTRA_ARGS als Array: nur Whitespace-Trennung, keine Glob-Expansion (identisch zu args_guard.py).
+read -r -a EXTRA_ARR <<<"${EXTRA_ARGS:-}"
+
 # ---------------------------------------------------------------------------
 # Netz-Isolation (NET_ISOLATE=1, Standard): Die Switch 2 darf ueber den Stick
 # nur TCP 55555/55556 auf diesem Host erreichen. Kein Forwarding ins LAN/Internet,
@@ -25,7 +28,7 @@ ISO_IFACES=()
 # Probe-Report: Status eines Laufs atomar schreiben (RUNNING / START_ERROR / ABORTED).
 probe_status() {  # $1=status $2=exit code $3=reason
     [[ -n "${PROBE_REPORT:-}" ]] || return 0
-    python3 - "$PROBE_REPORT" "$1" "$2" "$3" "${PROBE_RUN_ID:-}" "${PROBE_STARTED_AT:-}" <<'PY' || true
+    python3 - "$PROBE_REPORT" "$1" "$2" "$3" "${PROBE_RUN_ID:-}" "${PROBE_STARTED_AT:-}" <<'PY' 
 import json, os, sys, datetime
 path, status, code, reason, run_id, started = sys.argv[1:7]
 if status != "RUNNING":
@@ -40,22 +43,46 @@ rep = {"run_id": run_id, "started_at": started, "status": status,
        "result": None if status == "RUNNING" else status, "exit_code": None if status == "RUNNING" else int(code),
        "reason": reason, "full_install_tested": False}
 tmp = f"{path}.tmp-{os.getpid()}"
-with open(tmp, "w") as f:
-    json.dump(rep, f, indent=2)
-os.replace(tmp, path)
+try:
+    with open(tmp, "w") as f:
+        json.dump(rep, f, indent=2)
+    os.replace(tmp, path)
+except OSError as exc:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    print(f"[entrypoint] FEHLER: Probe-Report {path} nicht schreibbar ({status}): {exc}", flush=True)
+    sys.exit(14)
+PY
+}
+
+report_still_running() {  # 0 = Report dieses Laufs steht noch auf RUNNING (kein Ergebnis geschrieben)
+    python3 - "$PROBE_REPORT" "${PROBE_RUN_ID:-}" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit(0 if d.get("run_id") == sys.argv[2] and d.get("status") == "RUNNING" else 1)
 PY
 }
 
 on_exit() {
-    local rc="$1"
-    if [[ "${MODE:-}" == "probe" && "${LOCK_HELD:-0}" == "1" ]]; then
+    local rc="$1" final="$1"
+    if [[ "${MODE:-}" == "probe" && "${LOCK_HELD:-0}" == "1" && "${RUNNING_WRITTEN:-0}" == "1" ]]; then
         if [[ "${PROBE_LAUNCHED:-0}" == "1" ]]; then
-            probe_status ABORTED "$rc" "Probe-Prozess ohne Ergebnis beendet (rc=$rc)"
+            if report_still_running; then
+                # Kein Ergebnis im Report. rc=0 waere hier widerspruechlich -> technischer Fehler.
+                [[ "$rc" -eq 0 ]] && final=14
+                probe_status ABORTED "$final" "Probe-Prozess ohne Ergebnis im Report beendet (rc=$rc)" || final=14
+            fi
         else
-            probe_status START_ERROR "$rc" "${START_ERROR_REASON:-Startfehler vor dem Probe-Server} (rc=$rc)"
+            probe_status START_ERROR "$rc" "${START_ERROR_REASON:-Startfehler vor dem Probe-Server} (rc=$rc)" || final=14
         fi
     fi
     [[ -n "${LOCKP_PID:-}" ]] && { kill "$LOCKP_PID" 2>/dev/null; wait "$LOCKP_PID" 2>/dev/null; }
+    [[ "$final" -ne "$rc" ]] && { log "Exit-Code $rc -> $final (Report-Fehler)"; exit "$final"; }
     return 0
 }
 
@@ -379,8 +406,7 @@ case "${MODE}" in
         log "MODE=selftest -> Offline-Test: Keys, Switch-1-Firmware, Switch-2-Firmware (SHA-256), LDN-Krypto. Kein WLAN noetig."
         resolve_files || exit 2
         build_args
-        # shellcheck disable=SC2086
-        exec python3 "$APP" --self-test "${ARGS[@]}" ${EXTRA_ARGS}
+        exec python3 "$APP" --self-test "${ARGS[@]}" "${EXTRA_ARR[@]}"
         ;;
     serve|probe)
         if [[ "$MODE" == "probe" ]]; then
@@ -394,7 +420,12 @@ case "${MODE}" in
         if [[ "$MODE" == "probe" ]]; then
             export PROBE_RUN_ID="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
             export PROBE_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            probe_status RUNNING 0 "Lauf gestartet"
+            rm -f "$PROBE_REPORT".tmp-* 2>/dev/null   # Reste abgebrochener Schreibvorgaenge (Sperre gehalten)
+            if ! probe_status RUNNING 0 "Lauf gestartet"; then
+                log "ABBRUCH: Probe-Report $PROBE_REPORT nicht schreibbar -> Probe startet nicht (ein alter Report waere sonst irrefuehrend)."
+                exit 14
+            fi
+            RUNNING_WRITTEN=1
             log "Probe-Lauf $PROBE_RUN_ID gestartet (Report: $PROBE_REPORT)"
         fi
         cleanup_stale
@@ -421,6 +452,16 @@ case "${MODE}" in
         [[ "$DRY_RUN" == "1" ]] && ARGS+=(--dry-run)
         [[ "$VERBOSE" == "1" ]] && ARGS+=(-v)
         log "Argumente: ${ARGS[*]} ${EXTRA_ARGS}"
+        # Das gepruefte/abgeschottete Interface, die gepruefte Firmware usw. muessen exakt die sein,
+        # die der Server benutzt -> EXTRA_ARGS darf keine verwalteten Optionen setzen (jede Schreibweise).
+        START_ERROR_REASON="widerspruechliche Konfiguration (EXTRA_ARGS)"
+        EXP=(iface="$SERVE_IFACE" fw_dir="$NX2_DIR" prod_keys="$PROD_KEYS" nx1_fw="$NX1_FW" channel="$CHANNEL" mode="$LDN_MODE")
+        [[ -n "$CARRIER_TID" ]] && EXP+=(carrier_tid="$CARRIER_TID")
+        [[ -n "$CARRIER_VER" ]] && EXP+=(carrier_ver="$CARRIER_VER")
+        if ! EXTRA_ARGS="$EXTRA_ARGS" python3 "${APP_DIR:-/app}/args_guard.py" --expect "${EXP[@]}" -- "${ARGS[@]}"; then
+            log "ABBRUCH: Konfiguration widerspruechlich -> kein AP-Start."
+            exit 2
+        fi
         if [[ "${NET_ISOLATE:-1}" == "1" ]]; then
             if ! isolate_up "$SERVE_IFACE" ldn_mon ldn-tap || ! isolate_verify; then
                 isolate_down
@@ -433,10 +474,9 @@ case "${MODE}" in
             log "WARNUNG: NET_ISOLATE=0 -> keine Firewall. Der Host leitet Pakete vom Stick evtl. ins LAN weiter (ip_forward)."
         fi
         # Python als Kindprozess, damit die Regeln nach dem Stop wieder entfernt werden.
-        # shellcheck disable=SC2086
         PROBE_LAUNCHED=1
         WATCH_ARGS=("${ARGS[@]}"); [[ "$MODE" == "probe" ]] && WATCH_ARGS+=(--probe)
-        python3 -u "$(dirname "$APP")/serve_watch.py" "${WATCH_ARGS[@]}" ${EXTRA_ARGS} &
+        python3 -u "$(dirname "$APP")/serve_watch.py" "${WATCH_ARGS[@]}" "${EXTRA_ARR[@]}" &
         CHILD=$!
         trap 'kill -TERM "$CHILD" 2>/dev/null' TERM INT
         wait "$CHILD"; rc=$?

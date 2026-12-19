@@ -7,9 +7,10 @@ recognised as free is accepted:
 
   * `iw dev <if> info` must succeed and report exactly `type managed`
   * `iw dev <if> link` must succeed and report "Not connected"
-  * `ip -o addr show dev <if>` must succeed; every address is evaluated on
-    its own: any IPv4 outside 169.254.0.0/16 and any IPv6 that is not
-    link-local (fe80::/10) counts as a host address -> busy
+  * `ip -j addr show dev <if>` (structured JSON) must succeed and be parseable;
+    every address is evaluated on its own: any IPv4 outside 169.254.0.0/16 and
+    any IPv6 that is not link-local (fe80::/10) counts as a host address -> busy.
+    An empty address list is fine; unreadable output = unknown -> busy
 Any command failure or unparseable output is treated as "state unknown" -> busy.
 
 CLI: iface_state.py <ifname>   exit 0 = free, 1 = busy/unknown (reasons on stdout)
@@ -27,6 +28,35 @@ def run(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(list(args), capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return subprocess.CompletedProcess(list(args), 127, "", str(exc))
+
+
+def _addr_reasons(out: str) -> list[str]:
+    """Structured iproute2 JSON. Empty address list = fine; anything unreadable = unknown."""
+    import json
+
+    if not out.strip():
+        return ["'ip -j addr' lieferte keine Ausgabe -> Zustand unbekannt"]
+    try:
+        data = json.loads(out)
+        infos = [ai for link in data for ai in link.get("addr_info", [])]
+    except (ValueError, TypeError, AttributeError) as exc:
+        return [f"Adressausgabe nicht auswertbar ({exc.__class__.__name__}) -> Zustand unbekannt"]
+    reasons = []
+    for ai in infos:
+        local = ai.get("local") if isinstance(ai, dict) else None
+        if not local:
+            reasons.append(f"Adresseintrag ohne Adresse {ai!r} -> Zustand unbekannt")
+            continue
+        try:
+            ip = ipaddress.ip_address(local)
+        except ValueError:
+            reasons.append(f"Adresse nicht auswertbar: {local!r} -> Zustand unbekannt")
+            continue
+        if ip.version == 4 and ip not in ipaddress.ip_network("169.254.0.0/16"):
+            reasons.append(f"Host-IPv4 {local} (vom Host verwaltet, z. B. Unraid-Netzwerkeinstellungen)")
+        elif ip.version == 6 and not ip.is_link_local:
+            reasons.append(f"Host-IPv6 {local} (vom Host verwaltet)")
+    return reasons
 
 
 def busy_reasons(ifname: str, runner=run) -> tuple[list[str], str]:
@@ -49,23 +79,11 @@ def busy_reasons(ifname: str, runner=run) -> tuple[list[str], str]:
     elif "Not connected" not in out:
         reasons.append("Verbindungszustand nicht erkennbar")
 
-    addr = runner("ip", "-o", "addr", "show", "dev", ifname)
+    addr = runner("ip", "-j", "addr", "show", "dev", ifname)
     if addr.returncode != 0:
-        reasons.append(f"'ip addr show dev {ifname}' fehlgeschlagen (rc={addr.returncode}) -> Zustand unbekannt")
+        reasons.append(f"'ip -j addr show dev {ifname}' fehlgeschlagen (rc={addr.returncode}) -> Zustand unbekannt")
     else:
-        for line in (addr.stdout or "").splitlines():
-            mm = re.search(r"\binet6?\s+(\S+)", line)
-            if not mm:
-                continue
-            try:
-                ip = ipaddress.ip_interface(mm.group(1)).ip
-            except ValueError:
-                reasons.append(f"Adresse nicht auswertbar: {mm.group(1)}")
-                continue
-            if ip.version == 4 and ip not in ipaddress.ip_network("169.254.0.0/16"):
-                reasons.append(f"Host-IPv4 {mm.group(1)} (vom Host verwaltet, z. B. Unraid-Netzwerkeinstellungen)")
-            elif ip.version == 6 and not ip.is_link_local:
-                reasons.append(f"Host-IPv6 {mm.group(1)} (vom Host verwaltet)")
+        reasons.extend(_addr_reasons(addr.stdout or ""))
     return reasons, itype
 
 

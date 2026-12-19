@@ -27,6 +27,11 @@ from nx2_pc_server import (  # noqa: E402
 )
 
 
+def parse_args(argv=None):  # echter Upstream-Parser (fuer args_guard.py)
+    from nx2_ldn_server_upstream import parse_args as _pa
+    return _pa(argv)
+
+
 def handle_nim_client(conn, addr, catalog, dry_run=False):  # replaced by nx2_probe
     print("stub: upstream handler called (serve)", flush=True)
 

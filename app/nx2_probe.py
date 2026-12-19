@@ -19,6 +19,7 @@ Exit codes:
   12 PROBE_INCONCLUSIVE    session ended before a meaningful result (or no client), content
                            requested without prior metas, or a meta only present in another version
   13 PROBE_SESSION_ERROR   protocol/session error
+  14 PROBE_REPORT_ERROR    the final report could not be written (the result is only in the log)
 A JSON report is written to $PROBE_REPORT (default /data/probe_report.json).
 """
 from __future__ import annotations
@@ -53,7 +54,7 @@ from nx2_pc_server import (  # noqa: E402
 
 LOG = logging.getLogger("probe")
 CODES = {"PROBE_OK": 0, "PROBE_MISSING_META": 10, "PROBE_MISSING_CONTENT": 11,
-         "PROBE_INCONCLUSIVE": 12, "PROBE_SESSION_ERROR": 13}
+         "PROBE_INCONCLUSIVE": 12, "PROBE_SESSION_ERROR": 13, "PROBE_REPORT_ERROR": 14}
 STATE: dict = {"result": None, "code": None, "reason": "", "requested": [], "missing": [],
                "version_mismatches": [], "meta_ncas": 0, "stop_point": None}
 _done = threading.Event()
@@ -64,7 +65,7 @@ def _h(tid: int) -> str:
     return f"0x{tid:016x}"
 
 
-def write_report(catalog=None) -> None:
+def write_report(catalog=None) -> bool:
     path = os.environ.get("PROBE_REPORT", "/data/probe_report.json")
     sysup = getattr(catalog, "sysupdate_meta", None) if catalog is not None else None
     rep = {
@@ -91,8 +92,17 @@ def write_report(catalog=None) -> None:
         tmp.write_text(json.dumps(rep, indent=2), encoding="utf-8")
         os.replace(tmp, path)   # atomar
         LOG.warning("PROBE: Report geschrieben: %s", path)
+        return True
     except OSError as exc:
-        LOG.error("PROBE: Report nicht schreibbar (%s): %s", path, exc)
+        LOG.error("PROBE: Report NICHT geschrieben (%s): %s -> Ergebnis PROBE_REPORT_ERROR (Exit 14). "
+                  "Eigentliches Probe-Ergebnis war: %s", path, exc, STATE["result"])
+        try:
+            tmp.unlink(missing_ok=True)
+        except (OSError, UnboundLocalError):
+            pass
+        STATE.update(result_before_report_error=STATE["result"], result="PROBE_REPORT_ERROR",
+                     code=CODES["PROBE_REPORT_ERROR"], reason=f"Report nicht schreibbar: {exc}")
+        return False
 
 
 def _result(kind: str, reason: str, lines: list[str], catalog=None) -> None:
