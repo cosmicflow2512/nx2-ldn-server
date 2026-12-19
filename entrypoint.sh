@@ -262,7 +262,7 @@ case "${MODE}" in
         fi
         # Python als Kindprozess, damit die Regeln nach dem Stop wieder entfernt werden.
         # shellcheck disable=SC2086
-        python3 -u "$APP" "${ARGS[@]}" ${EXTRA_ARGS} &
+        python3 -u "$(dirname "$APP")/serve_watch.py" "${ARGS[@]}" ${EXTRA_ARGS} &
         CHILD=$!
         trap 'kill -TERM "$CHILD" 2>/dev/null' TERM INT
         wait "$CHILD"; rc=$?

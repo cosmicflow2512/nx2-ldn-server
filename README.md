@@ -82,6 +82,12 @@ iptables -S NX2_FWD; iptables -S NX2_IN; iptables -S FORWARD | sed -n 2p
 
 On the Switch 2 side, delete all saved Wi-Fi networks and unplug the dock's LAN cable, otherwise the console can still go online on its own.
 
+### Missing packages during `MODE=serve`
+
+`serve` runs the server through `app/serve_watch.py`. At startup it reports whether the firmware package contains the Variation 12 packages (`0x040000000000084e`).
+If the Switch 2 then asks for a meta that is not in the package, a clear block appears in the log naming the title ID. For `0x0400000000000840`–`0x040000000000085f` the block says: Variation 12 console, the Variation 11 firmware will not work, nothing gets installed (2211-0516).
+When the container stops, it lists every meta that was missing during the run.
+
 ## Without the template
 
 ```bash
