@@ -52,6 +52,8 @@ def _client(sock: socket.socket, steps: list, catalog) -> None:
                 sock.sendall(_hdr(MSG_GET_CONTENT, 24) + GET_CONTENT_ARG_STRUCT.pack(bytes.fromhex(st[1]), 0))
             elif k == "progress":
                 sock.sendall(_hdr(MSG_UPDATE_PROGRESS, 8) + struct.pack("<q", st[1]))
+            elif k == "garbage":
+                sock.sendall(b"\x00" * DELIVERY_HEADER_STRUCT.size)
             elif k == "close":
                 sock.shutdown(socket.SHUT_WR)
             time.sleep(0.05)

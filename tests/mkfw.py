@@ -28,8 +28,8 @@ def write_nca(d: Path, data: bytes, suffix: str) -> bytes:
     return cid
 
 
-def cnmt(tid: int, ver: int, mtype: int, contents: list[tuple[bytes, bytes, int]], metas: list[tuple[int, int, int]]) -> bytes:
-    raw = bytearray(HDR.pack(tid, ver, mtype, 0, 0, len(contents), len(metas), 0, 0))
+def cnmt(tid: int, ver: int, mtype: int, contents: list[tuple[bytes, bytes, int]], metas: list[tuple[int, int, int]], declare_extra: int = 0) -> bytes:
+    raw = bytearray(HDR.pack(tid, ver, mtype, 0, 0, len(contents), len(metas) + declare_extra, 0, 0))
     raw += bytes(0x20 - len(raw))
     for sha, cid, size in contents:
         raw += sha + cid + size.to_bytes(6, "little") + bytes([0, 1])   # attr, type(Program)
@@ -39,7 +39,7 @@ def cnmt(tid: int, ver: int, mtype: int, contents: list[tuple[bytes, bytes, int]
 
 
 def build(d: Path, titles: int, extra: list[int], listed_absent: list[int], drop_content: int,
-          drop_meta_nca: int, orphan: bool, bad_size: int) -> None:
+          drop_meta_nca: int, orphan: bool, bad_size: int, truncate_meta: int = 0) -> None:
     d.mkdir(parents=True, exist_ok=True)
     subs = [0x0100000000000800 + i for i in range(titles)] + extra
     listed = []
@@ -59,7 +59,9 @@ def build(d: Path, titles: int, extra: list[int], listed_absent: list[int], drop
     listed += [(t, SYSUP_VER, 1) for t in listed_absent]
     sys_nca = os.urandom(256)
     scid = write_nca(d, sys_nca, ".cnmt.nca")
-    (d / f"{scid.hex()}.cnmt").write_bytes(cnmt(SYSUP_TID, SYSUP_VER, 3, [], listed))
+    if truncate_meta:
+        listed = []   # Tabelle leer, Header deklariert aber Eintraege
+    (d / f"{scid.hex()}.cnmt").write_bytes(cnmt(SYSUP_TID, SYSUP_VER, 3, [], listed, declare_extra=truncate_meta))
     if orphan:
         write_nca(d, os.urandom(300), ".nca")
 
@@ -74,9 +76,10 @@ def main() -> None:
     p.add_argument("--drop-meta-nca", type=int, default=-1)
     p.add_argument("--orphan", action="store_true")
     p.add_argument("--bad-size", type=int, default=-1)
+    p.add_argument("--truncate-meta", type=int, default=0, help="SystemUpdate deklariert N Sub-Metas ohne Eintraege")
     a = p.parse_args()
     build(Path(a.dir), a.titles, [int(x, 16) for x in a.extra], [int(x, 16) for x in a.list_absent],
-          a.drop_content, a.drop_meta_nca, a.orphan, a.bad_size)
+          a.drop_content, a.drop_meta_nca, a.orphan, a.bad_size, a.truncate_meta)
 
 
 if __name__ == "__main__":

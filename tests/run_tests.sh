@@ -15,9 +15,12 @@ MKFW="python3 $ROOT/tests/mkfw.py"
 
 # ---------------------------------------------------------------- test app dir
 STUB="$T/app"; mkdir -p "$STUB"
-cp "$ROOT"/app/{extract_fw.py,validate_fw.py,instance_lock.py,serve_watch.py,nx2_probe.py,preflight.py,nx2_pc_server.py,nx1_keys.py,ldn_nl80211.py,lcs_host.py} "$STUB/"
+cp "$ROOT"/app/{extract_fw.py,validate_fw.py,instance_lock.py,serve_watch.py,nx2_probe.py,preflight.py,nx2_pc_server.py,nx1_keys.py,ldn_nl80211.py,lcs_host.py,iface_state.py} "$STUB/"
 cp "$ROOT/tests/stub_ldn_server.py" "$STUB/nx2_ldn_server.py"
 mkdir -p "$T/stubpf"; cp "$STUB"/* "$T/stubpf/"
+# App-Dir mit "freiem" Interface fuer Ablaeufe ueber den Entrypoint (kein echter Stick im Test)
+FREE="$T/appfree"; mkdir -p "$FREE"; cp "$STUB"/* "$FREE/"
+printf 'import sys; print("[iface] stub: frei"); sys.exit(0)\n' > "$FREE/iface_state.py"
 cat > "$T/stubpf/preflight.py" <<'PY'
 import sys; print("stub preflight", " ".join(sys.argv[1:])); sys.exit(0)
 PY
@@ -44,6 +47,7 @@ $MKFW "$T/v/dm" --drop-meta-nca 2;        $V "$T/v/dm"   >/dev/null; check "Meta
 $MKFW "$T/v/bs" --bad-size 0;             $V "$T/v/bs"   >/dev/null; check "Groesse passt nicht zur CNMT -> rc=1" '[[ $? -eq 1 ]]'
 $MKFW "$T/v/or" --orphan;                 out=$($V "$T/v/or"); rc=$?
 check "verwaiste Content-NCA -> WARN, rc=0" '[[ $rc -eq 0 ]] && grep -q "WARN" <<<"$out"'
+$MKFW "$T/v/tm" --truncate-meta 4;       $V "$T/v/tm"   >/dev/null; check "abgeschnittene SystemUpdate-Metatabelle -> rc=1" '[[ $? -eq 1 ]]'
 $MKFW "$T/v/la" --list-absent 0x040000000000084e; out=$($V "$T/v/la"); rc=$?
 check "vom SystemUpdate gelistet, nicht im Paket -> nur INFO (rc=0)" '[[ $rc -eq 0 ]] && grep -q "INFO: 1 vom SystemUpdate" <<<"$out"'
 
@@ -91,6 +95,47 @@ print("restored" if (tgt / "old").exists() else "lost")
 PY
 )
 check "Fehler beim finalen Austausch -> alter Ordner wiederhergestellt" '[[ $out == *restored ]]'
+
+D="$T/x3"; mkdir -p "$D"; zipdir "$T/v/ok" "$D/A.zip"; $MKFW "$T/v/six" --titles 5; zipdir "$T/v/six" "$D/B.zip"
+out=$(python3 - "$STUB" "$D" <<'PY'
+import os, sys
+sys.path.insert(0, sys.argv[1]); d = sys.argv[2]
+import validate_fw, extract_fw as E
+real = validate_fw.validate
+def swapping(*a, **k):
+    os.replace(f"{d}/B.zip", f"{d}/A.zip")      # ZIP waehrend der Validierung ersetzt (neue Datei)
+    return real(*a, **k)
+validate_fw.validate = swapping
+sys.argv = ["extract_fw.py", f"{d}/A.zip", f"{d}/fw/NX2_from_zip"]
+print("RC", E.main())
+PY
+)
+check "ZIP waehrend der Validierung ersetzt -> rc=1, kein Marker" '[[ $(tail -1 <<<"$out") == "RC 1" && ! -e $D/fw/NX2_from_zip/.complete ]] && grep -q "ersetzt" <<<"$out"'
+
+# ---------------------------------------------------------------- iface_state.py
+echo "== iface_state.py (Interface frei? ausfallsicher)"
+ifs() {  # $1=python dict of fake outputs -> prints reasons count
+    python3 - "$STUB" "$1" <<'PY'
+import sys, ast, subprocess; sys.path.insert(0, sys.argv[1])
+from iface_state import busy_reasons
+spec = ast.literal_eval(sys.argv[2])
+def runner(*a):
+    key = "info" if a[:2] == ("iw", "dev") and a[-1] == "info" else "link" if a[:2] == ("iw", "dev") else "addr"
+    rc, out = spec.get(key, (0, ""))
+    return subprocess.CompletedProcess(a, rc, out, "")
+r, t = busy_reasons("wlan0", runner=runner)
+print(len(r))
+PY
+}
+FREEI='"info":(0,"Interface wlan0\n\ttype managed\n"),"link":(0,"Not connected.\n")'
+check "managed, nicht verbunden, nur fe80 -> frei" '[[ $(ifs "{$FREEI,\"addr\":(0,\"3: wlan0 inet6 fe80::1/64 scope link\")}") == 0 ]]'
+check "unbekannter Typ -> belegt/unklar" '[[ $(ifs "{\"info\":(0,\"Interface wlan0\"),\"link\":(0,\"Not connected.\")}") -ge 1 ]]'
+check "Typ AP -> belegt" '[[ $(ifs "{\"info\":(0,\"type AP\"),\"link\":(0,\"Not connected.\")}") -ge 1 ]]'
+check "iw dev info fehlgeschlagen -> unklar" '[[ $(ifs "{\"info\":(1,\"\"),\"link\":(0,\"Not connected.\")}") -ge 1 ]]'
+check "iw dev link fehlgeschlagen -> unklar" '[[ $(ifs "{\"info\":(0,\"type managed\"),\"link\":(1,\"\")}") -ge 1 ]]'
+check "ip addr fehlgeschlagen -> unklar" '[[ $(ifs "{$FREEI,\"addr\":(1,\"\")}") -ge 1 ]]'
+check "169.254.x + 192.168.x gleichzeitig -> belegt" '[[ $(ifs "{$FREEI,\"addr\":(0,\"3: wlan0 inet 169.254.1.1/16\n3: wlan0 inet 192.168.3.4/24\")}") -ge 1 ]]'
+check "globale IPv6 -> belegt" '[[ $(ifs "{$FREEI,\"addr\":(0,\"3: wlan0 inet6 2001:db8::5/64 scope global\")}") -ge 1 ]]'
 
 # ---------------------------------------------------------------- resolve_files
 echo "== resolve_files (entrypoint.sh)"
@@ -144,7 +189,7 @@ import nx2_ldn_server as S
 class A: ifname="wlan0"; phy="phy0"; driver="rtw88_8822bu"; mac="x"; has_ap=has_monitor=has_ctrl_port=True; score=1
 S.discover_wireless_interfaces = lambda: [A()]
 class R:
-    def __init__(s, out=""): s.stdout=out; s.stderr=""
+    def __init__(s, out="", rc=0): s.stdout=out; s.stderr=""; s.returncode=rc
 def fake_run(*a, **k):
     if a[:2] == ("iw", "dev") and a[-1] == "link": return R("Connected to 11:22:33:44:55:66")
     if a[:2] == ("iw", "dev") and a[-1] == "info": return R("type managed")
@@ -192,9 +237,29 @@ probe "[$SU,[\"close\"]]" "$P/v11"
 check "Verbindungsabbruch -> PROBE_INCONCLUSIVE, Exit 12" '[[ $PRC -eq 12 ]]'
 probe "[$SU,[\"content\",\"ffffffffffffffffffffffffffffffff\"]]" "$P/v11"
 check "angeforderter Content fehlt -> Exit 11" '[[ $PRC -eq 11 ]]'
+probe "[[\"content_first_real\"]]" "$P/v11"
+check "Firmware-Datei ohne vorherige Metas -> PROBE_INCONCLUSIVE, Exit 12" '[[ $PRC -eq 12 ]]'
+probe "[$SU,[\"meta\",\"0100000000000800\",1,1],[\"progress\",1]]" "$P/v11"
+check "abweichende Meta-Version -> Exit 12 + im Report dokumentiert" '[[ $PRC -eq 12 ]] && python3 -c "import json;d=json.load(open(\"$T/probe.json\"));assert d[\"version_mismatches\"][0][\"requested\"]==\"0x00000001\""'
+probe "[$SU,[\"garbage\"]]" "$P/v11"
+check "Protokollfehler -> PROBE_SESSION_ERROR, Exit 13" '[[ $PRC -eq 13 ]]'
 probe "[$SU,$SUB,[\"progress\",1]]" "$P/v11" 0x0100C3601518C000
 check "alternativer Carrier wird angezeigt (Civ VII)" 'grep -q "Civilization VII" <<<"$POUT" && ! grep -q "Mario Kart" <<<"$POUT"'
 check "Startbanner ohne pauschale Variation-12-Ablehnung" '! grep -q "lehnen es ab" <<<"$POUT" && grep -q "kompatibel sein" <<<"$POUT"'
+
+echo "== Probe-Report-Lebenszyklus / Belegung vor AP-Start (Entrypoint)"
+envp() { env DATA_DIR="$1" APP_DIR="$2" NET_ISOLATE=0 IFACE=auto CHANNEL=1 LDN_MODE=ap EXTRA_ARGS="" CARRIER_TID="" CARRIER_VER="" \
+         HAS_EXFAT="" DRY_RUN=0 VERBOSE=0 FW_DIR="" MODE="$3" PROBE_SCENARIO="${4:-}" STUB_RX="$T/rx" bash "$ROOT/entrypoint.sh" > "$T/ep.log" 2>&1; }
+D="$T/pr1"; mkbase "$D"
+echo '{"run_id":"alt","status":"FINISHED","result":"PROBE_OK","exit_code":0}' > "$D/probe_report.json"
+envp "$D" "$STUB" probe; rc=$?
+check "Startfehler (Firmware fehlt) -> Exit 2, alter PROBE_OK-Report ersetzt durch START_ERROR" '[[ $rc -eq 2 ]] && python3 -c "import json;d=json.load(open(\"$D/probe_report.json\"));assert d[\"status\"]==\"START_ERROR\" and d[\"run_id\"]!=\"alt\" and d[\"exit_code\"]==2"'
+D="$T/pr2"; mkbase "$D"; mkdir -p "$D/firmwares"; cp -r "$T/v/ok" "$D/firmwares/A"
+envp "$D" "$STUB" probe; rc=$?
+check "belegtes/unklares Interface unmittelbar vor probe -> Exit 5, kein AP-Start" '[[ $rc -eq 5 ]] && grep -q "kein AP-Start" "$T/ep.log" && ! grep -q "LDN AP LIVE" "$T/ep.log"'
+check "  Report: START_ERROR mit Grund WLAN-Interface" 'python3 -c "import json;d=json.load(open(\"$D/probe_report.json\"));assert d[\"status\"]==\"START_ERROR\" and \"WLAN\" in d[\"reason\"]"'
+envp "$D" "$STUB" serve; rc=$?
+check "belegtes/unklares Interface unmittelbar vor serve -> Exit 5" '[[ $rc -eq 5 ]] && ! grep -q "LDN AP LIVE" "$T/ep.log"'
 
 # ---------------------------------------------------------------- instance lock
 echo "== Instanz-Sperre"
@@ -237,18 +302,24 @@ if [[ "$(id -u)" -eq 0 ]] && command -v iptables-nft >/dev/null && iptables-nft 
     D="$T/s1"; mkbase "$D"; mkdir -p "$D/firmwares"; cp -r "$T/v/ok" "$D/firmwares/A"
     envs=(DATA_DIR="$D" APP_DIR="$STUB" NET_ISOLATE=1 IPT_BACKEND=nft IFACE=auto CHANNEL=1 LDN_MODE=ap
           EXTRA_ARGS="" CARRIER_TID="" CARRIER_VER="" HAS_EXFAT="" DRY_RUN=0 VERBOSE=0 FW_DIR="")
-    ( env "${envs[@]}" MODE=serve bash "$ROOT/entrypoint.sh" > "$T/serve.log" 2>&1 ) & SP=$!
+    ( env "${envs[@]}" APP_DIR="$FREE" MODE=serve bash "$ROOT/entrypoint.sh" > "$T/serve.log" 2>&1 ) & SP=$!
     for _ in $(seq 1 60); do grep -q "LDN AP LIVE" "$T/serve.log" && break; sleep 0.25; done
     during=$(iptables-nft -S | grep -c "^-N NX2_")
     kill -TERM $SP; wait $SP; rc=$?
     check "serve: Isolation aktiv waehrend Lauf" '[[ $during -ge 3 ]]'
     check "serve: SIGTERM -> rc=0, Kindprozess beendet" '[[ $rc -eq 0 ]] && grep -q "stub server: SIGTERM" "$T/serve.log"'
     check "serve: Isolation nach Stop entfernt" '[[ $(iptables-nft -S | grep -c "^-N NX2_") -eq 0 ]]'
-    env "${envs[@]}" MODE=probe PROBE_SCENARIO="[$SU,[\"meta\",\"040000000000084e\",1543599420,1]]" STUB_RX="$T/rx" \
-        bash "$ROOT/entrypoint.sh" > "$T/probe.log" 2>&1; rc=$?
-    check "probe ueber entrypoint: Exit-Code 10 bis zum Container durchgereicht" '[[ $rc -eq 10 ]]'
-    check "probe ueber entrypoint: probe_report.json in /data" '[[ -f $D/probe_report.json ]]'
-    check "probe: Isolation danach entfernt" '[[ $(iptables-nft -S | grep -c "^-N NX2_") -eq 0 ]]'
+    for spec in "0|[$SU,$SUB,[\"progress\",1]]|PROBE_OK" \
+                "10|[$SU,[\"meta\",\"040000000000084e\",1543599420,1]]|PROBE_MISSING_META" \
+                "11|[$SU,[\"content\",\"ffffffffffffffffffffffffffffffff\"]]|PROBE_MISSING_CONTENT" \
+                "12|[$SU,[\"close\"]]|PROBE_INCONCLUSIVE" \
+                "13|[$SU,[\"garbage\"]]|PROBE_SESSION_ERROR"; do
+        IFS='|' read -r want scen res <<<"$spec"
+        rm -f "$D/probe_report.json"
+        env "${envs[@]}" APP_DIR="$FREE" MODE=probe PROBE_SCENARIO="$scen" STUB_RX="$T/rx" bash "$ROOT/entrypoint.sh" > "$T/probe.log" 2>&1; rc=$?
+        check "probe ueber Entrypoint: $res -> Container-Exit $want, Report FINISHED" '[[ $rc -eq $want ]] && python3 -c "import json;d=json.load(open(\"$D/probe_report.json\"));assert d[\"result\"]==\"$res\" and d[\"exit_code\"]==$want and d[\"status\"]==\"FINISHED\" and d[\"run_id\"]"'
+    done
+    check "probe: Isolation nach allen Laeufen entfernt" '[[ $(iptables-nft -S | grep -c "^-N NX2_") -eq 0 ]]'
 else
     echo "SKIP  Firewall-/serve-/probe-entrypoint-Tests (nicht root oder kein iptables-nft)"
 fi

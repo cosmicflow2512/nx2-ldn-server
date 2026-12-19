@@ -32,6 +32,8 @@ The upstream files in `app/` are unchanged; see `app/UPSTREAM_SHA256`, which was
 A zip of the Switch 2 firmware (`*Switch2*Firmware*.zip`, `NX2*.zip`) is extracted automatically and **transactionally** into `firmwares/NX2_from_zip/`:
 the files go into a hidden temporary folder first, with a CRC-32 check on every member. The folder is then validated (`.cnmt` count = `.cnmt.nca` count, upstream catalog with SHA-256, SystemUpdate meta present) and only then renamed.
 A folder without the `.complete` marker, for example from an interrupted run, is never used; it is discarded and extracted again. If the zip changes, the folder is rebuilt.
+The SHA-256 for the marker and the extraction come from the **same open file**. If the zip changes during processing, or is replaced by another file (e.g. while it is still being copied to the share), the run aborts and no marker is written.
+A SystemUpdate CNMT whose sub-meta table is truncated counts as broken (FAIL). Sub-metas that are listed but missing locally, in an otherwise valid table, remain INFO.
 If there are several firmware folders, nothing is guessed. Set `FW_DIR` (relative to `/data` or absolute). `FW_DIR` applies to `check`, `probe` and `serve`.
 A Switch 1 firmware zip is read directly; no extraction needed.
 
@@ -49,7 +51,13 @@ A Switch 1 firmware zip is read directly; no extraction needed.
 ### What `MODE=check` tests
 
 1. **Environment:** root; `iw`/`ip` present; `cryptography` (AES-ECB/CTR, AES-CCM); `/proc/sys` writable (privileged); AF_PACKET raw socket; host network; `cfg80211`/`mac80211`; the nl80211 Generic Netlink family; `/dev/net/tun` plus creating a TAP device.
-2. **Adapter:** interface present; driver and USB ID, compared against the drivers confirmed in the thread; AP mode, monitor mode, `CONTROL_PORT_OVER_NL80211`, and the AP + monitor interface combination; the LDN channel is usable (no `disabled`/`no IR`/`radar`); regulatory domain; rfkill; leftover `ldn_mon`/`ldn-tap` interfaces from an earlier run. **Interface busy** means connected to a Wi-Fi network, not of type `managed`, or holding a host IP address. It is a FAIL, and the live test is skipped.
+2. **Adapter:** interface present; driver and USB ID, compared against the drivers confirmed in the thread; AP mode, monitor mode, `CONTROL_PORT_OVER_NL80211`, and the AP + monitor interface combination; the LDN channel is usable (no `disabled`/`no IR`/`radar`); regulatory domain; rfkill; leftover `ldn_mon`/`ldn-tap` interfaces from an earlier run.
+   **Interface free?** (`app/iface_state.py`, fail-safe) is accepted only if all three hold:
+   - `iw dev … info` succeeds and reports exactly `type managed`
+   - `iw dev … link` reports `Not connected`
+   - no address of its own is a host address: every IPv4 outside 169.254/16 and every IPv6 that is not `fe80::/10` counts
+
+   A failed command or unreadable output counts as "unclear". The result is a FAIL, and the live test is skipped. `probe` and `serve` run the same check **immediately before the AP starts**; if it fails, they exit with code 5.
 3. **Ports:** TCP 55555/55556 are free.
 4. **Files:** extracts the secrets from `prod.keys` + NX1_FW; checks the SHA-256 of every Switch 2 firmware file (upstream); checks the SystemUpdate meta and `has_exfat`.
    **Completeness** (`app/validate_fw.py`, container add-on): every `.cnmt` has its `.cnmt.nca`, and every content referenced in a `.cnmt` is present as a `.nca` with the expected size and full SHA-256 (FAIL otherwise). Orphan NCAs give a WARN. The upstream loader does not check this in normal mode: it would accept a package with a missing referenced NCA.
@@ -64,6 +72,18 @@ The container exits with exit code 0 and `ALLES OK` only when every item passed 
 - `check`, `probe` and `serve` take a host-wide lock: an abstract Unix socket in the shared host network namespace. The kernel releases it automatically when the container ends. A second instance aborts with exit code 4.
 - Every instance uses its own firewall chains (`NX2_<id>_IN/_OUT/_FWD`) and removes only those. Chains left over from crashed runs are removed only by the current lock holder.
 - The isolation covers IPv4 (`iptables`) and, when IPv6 is enabled in the kernel, IPv6 (`ip6tables`) with the same backend as the host. It makes no global IPv6 changes on the host.
+
+### Limitation: upstream self-test
+
+The upstream self-test, which is mandatory in `check`, requires at least 200 NCAs and 140 metas (`nx2_ldn_server.py`, unchanged).
+A smaller but structurally complete package would fail there, even though the container's completeness check (`validate_fw.py`) passes.
+For the documented full 23.0.1 package (299/150) this does not apply. The report lists the container check and the upstream self-test separately.
+
+### Run times
+
+The firmware is read several times: ZIP SHA-256, upstream SHA prefixes, full SHA-256 of the content NCAs, upstream self-test.
+To keep this down, `extract_fw.py` hashes and extracts from **one** open file. If the startup script has already fully checked a folder in the same run (`NX2_VALIDATED`), `preflight.py` does not hash it again.
+The startup script logs the duration of each check. Integrity checks are never switched off for speed.
 
 ### Pinned versions
 
@@ -113,11 +133,13 @@ It stops before the first real firmware file or at `UpdateProgress`. Before star
 | `PROBE_OK` | 0 | Every meta requested **in this session** was in the package. **Not a guarantee** that the full update will succeed. |
 | `PROBE_MISSING_META` | 10 | A requested meta is missing from the package. For `0x040000000000084e`, the GBAtemp thread observed this together with additional text-to-speech packages (Variation 12) and 2211-0516. |
 | `PROBE_MISSING_CONTENT` | 11 | A requested content is missing from the package. |
-| `PROBE_INCONCLUSIVE` | 12 | Session ended before a meaningful result (disconnect, Exit, UpdateProgress without metas, no client). |
+| `PROBE_INCONCLUSIVE` | 12 | Session ended before a meaningful result: disconnect, Exit, UpdateProgress or firmware file **without prior meta requests**, no client. Also when a meta was only present **in a different version** (upstream fallback: same title ID and type). The mismatch is recorded in the report under `version_mismatches`. |
 | `PROBE_SESSION_ERROR` | 13 | Protocol or session error. |
 
-Other exit codes: 1 general, 2 configuration (files), 3 firewall, 4 another instance is running.
-The report `/data/probe_report.json` contains: timestamp, result, exit code, reason, firmware folder and version, number of requested metas, requested and missing title IDs, and where the probe stopped.
+Other exit codes: 1 general, 2 configuration (files/stick), 3 firewall, 4 another instance is running, 5 Wi-Fi interface busy or state unclear.
+The report `/data/probe_report.json` is written **atomically** (temp file plus `rename`) and belongs to exactly one run: `run_id`, `started_at`, `status`.
+`status` is `RUNNING` (written immediately after the lock is taken), `FINISHED` (result from the probe process), `START_ERROR` (error before the probe server, e.g. files, stick, firewall) or `ABORTED`. An old `PROBE_OK` therefore cannot survive a new run that fails.
+It also contains: result, exit code, reason, firmware folder and version, number of requested metas, requested and missing title IDs, version mismatches, and where the probe stopped.
 
 The client variation the Switch 2 reports (`var=12`) says nothing on its own. GBAtemp post 10964376 documents a console with `var=12` that updated with a package without `084e`. The deciding factor is which metas the console actually requests.
 Not verified: whether the console temporarily stores the meta NCAs it received. The upstream `--dry-run` also sends a meta NCA and is described as "no flash". No guarantee is given that nothing on the console was changed.

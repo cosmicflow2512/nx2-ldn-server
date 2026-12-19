@@ -148,7 +148,10 @@ def validate(fw_dir: Path, verify_sha256: bool = True) -> Result:
     else:
         tid, ver, raw, moff, meta_cnt, _ext = sysups[0]
         r.sysupdate = (tid, ver)
-        if meta_cnt and moff + meta_cnt * META_REC.size <= len(raw):
+        if meta_cnt and moff + meta_cnt * META_REC.size > len(raw):
+            r.err(f"SystemUpdate-CNMT: Meta-Tabelle abgeschnitten ({meta_cnt} Eintraege deklariert, "
+                  f"Platz fuer {max(0, (len(raw) - moff) // META_REC.size)})")
+        elif meta_cnt:
             present = {(t, ty) for t, _v, ty in r.metas}
             for i in range(meta_cnt):
                 st, sv, sty, _sa = META_REC.unpack_from(raw, moff + i * META_REC.size)

@@ -16,7 +16,8 @@ Exit codes:
    0 PROBE_OK              every meta requested in this session was present
   10 PROBE_MISSING_META    a requested meta is not in the package
   11 PROBE_MISSING_CONTENT a requested content is not in the package
-  12 PROBE_INCONCLUSIVE    session ended before a meaningful result (or no client)
+  12 PROBE_INCONCLUSIVE    session ended before a meaningful result (or no client), content
+                           requested without prior metas, or a meta only present in another version
   13 PROBE_SESSION_ERROR   protocol/session error
 A JSON report is written to $PROBE_REPORT (default /data/probe_report.json).
 """
@@ -54,7 +55,7 @@ LOG = logging.getLogger("probe")
 CODES = {"PROBE_OK": 0, "PROBE_MISSING_META": 10, "PROBE_MISSING_CONTENT": 11,
          "PROBE_INCONCLUSIVE": 12, "PROBE_SESSION_ERROR": 13}
 STATE: dict = {"result": None, "code": None, "reason": "", "requested": [], "missing": [],
-               "meta_ncas": 0, "stop_point": None}
+               "version_mismatches": [], "meta_ncas": 0, "stop_point": None}
 _done = threading.Event()
 FW_DIR = ""
 
@@ -67,6 +68,9 @@ def write_report(catalog=None) -> None:
     path = os.environ.get("PROBE_REPORT", "/data/probe_report.json")
     sysup = getattr(catalog, "sysupdate_meta", None) if catalog is not None else None
     rep = {
+        "run_id": os.environ.get("PROBE_RUN_ID", ""),
+        "started_at": os.environ.get("PROBE_STARTED_AT", ""),
+        "status": "FINISHED",
         "timestamp": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
         "result": STATE["result"] or "PROBE_INCONCLUSIVE",
         "exit_code": STATE["code"] if STATE["code"] is not None else CODES["PROBE_INCONCLUSIVE"],
@@ -76,12 +80,16 @@ def write_report(catalog=None) -> None:
         "metas_requested": len(STATE["requested"]),
         "requested_title_ids": sorted({_h(t) for t, _v, _ty in STATE["requested"]}),
         "missing": [{"title_id": _h(t), "version": f"0x{v:08x}", "type": ty} for t, v, ty in STATE["missing"]],
+        "version_mismatches": [{"title_id": _h(t), "requested": f"0x{rv:08x}", "in_package": f"0x{pv:08x}", "type": ty}
+                               for t, rv, pv, ty in STATE["version_mismatches"]],
         "meta_ncas_sent": STATE["meta_ncas"],
         "stopped_at": STATE["stop_point"],
         "full_install_tested": False,
     }
     try:
-        Path(path).write_text(json.dumps(rep, indent=2), encoding="utf-8")
+        tmp = Path(f"{path}.tmp-{os.getpid()}")
+        tmp.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+        os.replace(tmp, path)   # atomar
         LOG.warning("PROBE: Report geschrieben: %s", path)
     except OSError as exc:
         LOG.error("PROBE: Report nicht schreibbar (%s): %s", path, exc)
@@ -97,6 +105,18 @@ def _result(kind: str, reason: str, lines: list[str], catalog=None) -> None:
     write_report(catalog)
     _done.set()
     threading.Timer(2.0, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+
+
+def _ok_or_mismatch(reason: str, lines: list[str], catalog) -> None:
+    mm = STATE["version_mismatches"]
+    if mm:
+        _result("PROBE_INCONCLUSIVE", f"{reason}, aber {len(mm)} Versionsabweichung(en)",
+                [f"Alle angeforderten Title-IDs waren vorhanden, bei {len(mm)} aber in anderer Version "
+                 "(Upstream liefert dann die vorhandene Version).",
+                 *[f"  {_h(t)}: angefordert v0x{rv:08x}, im Paket v0x{pv:08x}" for t, rv, pv, _ty in mm[:10]],
+                 "Ob die Konsole das akzeptiert, ist ungeklaert -> Ergebnis UNKLAR, keine Freigabe."], catalog)
+    else:
+        _result("PROBE_OK", reason, lines, catalog)
 
 
 OK_LINES = [
@@ -134,6 +154,11 @@ def probe_nim_client(conn: socket.socket, addr: tuple[str, int], catalog, dry_ru
                 if me is None:
                     m = catalog.metas_by_id_type.get((tid, mtype), [])
                     me = m[0] if len(m) == 1 else None
+                    if me is not None:
+                        # Upstream-Fallback (gleiche Title-ID + Typ, andere Version) beibehalten, aber dokumentieren.
+                        STATE["version_mismatches"].append((tid, ver, me.version, mtype))
+                        LOG.warning("PROBE: Versionsabweichung %s: angefordert v0x%08x, im Paket v0x%08x (Upstream-Fallback)",
+                                    _h(tid), ver, me.version)
                 if me is None:
                     STATE["missing"].append((tid, ver, mtype))
                     STATE["stop_point"] = "missing_meta"
@@ -151,7 +176,7 @@ def probe_nim_client(conn: socket.socket, addr: tuple[str, int], catalog, dry_ru
                 payload = me.to_packaged_content_info()
                 _send_reply_header(conn, MSG_GET_META_PACKAGED_CONTENT_INFO, len(payload))
                 conn.sendall(payload)
-                LOG.info("PROBE: Meta %d vorhanden %s v0x%08x", len(req), _h(tid), ver)
+                LOG.info("PROBE: Meta %d %s angefordert v0x%08x -> geliefert v0x%08x", len(req), _h(tid), ver, me.version)
 
             elif msg_id == MSG_GET_CONTENT:
                 cid, _flag = GET_CONTENT_ARG_STRUCT.unpack(_recv_exact(conn, GET_CONTENT_ARG_STRUCT.size))
@@ -164,7 +189,12 @@ def probe_nim_client(conn: socket.socket, addr: tuple[str, int], catalog, dry_ru
                     return
                 if not fe.path.name.endswith(".cnmt.nca"):
                     STATE["stop_point"] = "first_content"
-                    _result("PROBE_OK", "Switch 2 verlangt die erste Firmware-Datei",
+                    if not req:
+                        _result("PROBE_INCONCLUSIVE", "Firmware-Datei ohne vorherige Meta-Anfragen angefordert",
+                                ["Switch 2 verlangte eine Firmware-Datei, ohne vorher Metas anzufordern - keine Aussage moeglich. Nicht gesendet."],
+                                catalog)
+                        return
+                    _ok_or_mismatch("Switch 2 verlangt die erste Firmware-Datei",
                             [f"{len(req)} Metas angefordert, alle vorhanden. Gestoppt VOR der ersten Firmware-Datei ({fe.path.name})."]
                             + OK_LINES, catalog)
                     return
@@ -182,7 +212,7 @@ def probe_nim_client(conn: socket.socket, addr: tuple[str, int], catalog, dry_ru
                     _result("PROBE_INCONCLUSIVE", "UpdateProgress ohne Meta-Anfragen",
                             ["Switch 2 meldete die Update-Groesse, ohne vorher Metas anzufordern - keine Aussage moeglich."], catalog)
                     return
-                _result("PROBE_OK", "UpdateProgress erreicht",
+                _ok_or_mismatch("UpdateProgress erreicht",
                         [f"{len(req)} Metas angefordert, alle vorhanden. Gestoppt bei UpdateProgress "
                          f"({total / 1048576:.1f} MB), VOR der ersten Firmware-Datei."] + OK_LINES, catalog)
                 return

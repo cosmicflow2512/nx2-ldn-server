@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -27,12 +28,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 MARKER = ".complete"
 
 
-def zip_id(src: Path) -> dict:
+def _hash_fileobj(f) -> str:
     h = hashlib.sha256()
+    f.seek(0)
+    while buf := f.read(1 << 20):
+        h.update(buf)
+    f.seek(0)
+    return h.hexdigest()
+
+
+def zip_id(src: Path) -> dict:
     with src.open("rb") as f:
-        while buf := f.read(1 << 20):
-            h.update(buf)
-    return {"zip": src.name, "size": src.stat().st_size, "sha256": h.hexdigest()}
+        st = os.fstat(f.fileno())
+        return {"zip": src.name, "size": st.st_size, "sha256": _hash_fileobj(f)}
+
+
+def _same_source(f, src: Path, st0: os.stat_result) -> str | None:
+    """None if the opened file is unchanged and the path still points to it, else a reason."""
+    st1 = os.fstat(f.fileno())
+    if (st1.st_size, st1.st_mtime_ns) != (st0.st_size, st0.st_mtime_ns):
+        return "ZIP wurde waehrend der Verarbeitung veraendert"
+    try:
+        sp = src.stat()
+    except OSError:
+        return "ZIP wurde waehrend der Verarbeitung entfernt"
+    if (sp.st_dev, sp.st_ino) != (st1.st_dev, st1.st_ino):
+        return "ZIP wurde waehrend der Verarbeitung durch eine andere Datei ersetzt"
+    return None
 
 
 def is_complete(target: Path, src: Path | None) -> bool:
@@ -84,9 +106,13 @@ def main() -> int:
     tmp = target.parent / f".{target.name}.tmp-{os.getpid()}"
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir()
+    srcf = src.open("rb")   # one open file for hash AND extraction -> marker always matches the content
     try:
+        t0 = time.time()
+        st0 = os.fstat(srcf.fileno())
+        src_sha = _hash_fileobj(srcf)
         names: set[str] = set()
-        with zipfile.ZipFile(src) as zf:
+        with zipfile.ZipFile(srcf) as zf:
             for info in zf.infolist():
                 if info.is_dir():
                     continue
@@ -104,7 +130,7 @@ def main() -> int:
         cnmt = sum(1 for n in names if n.endswith(".cnmt"))
         cnmt_nca = sum(1 for n in names if n.endswith(".cnmt.nca"))
         nca = sum(1 for n in names if n.endswith(".nca") and not n.endswith(".cnmt.nca"))
-        log(f"entpackt: {cnmt} .cnmt, {cnmt_nca} .cnmt.nca, {nca} .nca")
+        log(f"entpackt: {cnmt} .cnmt, {cnmt_nca} .cnmt.nca, {nca} .nca ({time.time() - t0:.1f}s inkl. ZIP-SHA-256)")
         if cnmt == 0 or nca == 0:
             raise ValueError("ZIP enthaelt keine vollstaendige Switch-2-Firmware (.cnmt oder .nca fehlen)")
         if cnmt != cnmt_nca:
@@ -125,7 +151,10 @@ def main() -> int:
             raise ValueError(f"Firmware unvollstaendig ({len(res.errors)} Fehler)")
         log(f"Vollstaendigkeit OK: {res.content_present}/{res.content_refs} referenzierte Content-NCAs vorhanden, Groesse + SHA-256 passend")
 
-        info = zip_id(src) | {"cnmt": cnmt, "cnmt_nca": cnmt_nca, "nca": nca}
+        changed = _same_source(srcf, src, st0)
+        if changed:
+            raise ValueError(f"{changed} -> kein Marker, bitte erneut starten, wenn das Kopieren fertig ist")
+        info = {"zip": src.name, "size": st0.st_size, "sha256": src_sha, "cnmt": cnmt, "cnmt_nca": cnmt_nca, "nca": nca}
         (tmp / MARKER).write_text(json.dumps(info))
         swap_in(tmp, target)
         log(f"fertig -> {target}")
@@ -134,6 +163,8 @@ def main() -> int:
         log(f"FEHLER: {exc} -> Entpacken verworfen, {target.name} unveraendert")
         shutil.rmtree(tmp, ignore_errors=True)
         return 1
+    finally:
+        srcf.close()
 
 
 if __name__ == "__main__":

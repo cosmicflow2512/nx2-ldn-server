@@ -22,6 +22,43 @@ IP6T=""
 V6=0
 ISO_IFACES=()
 
+# Probe-Report: Status eines Laufs atomar schreiben (RUNNING / START_ERROR / ABORTED).
+probe_status() {  # $1=status $2=exit code $3=reason
+    [[ -n "${PROBE_REPORT:-}" ]] || return 0
+    python3 - "$PROBE_REPORT" "$1" "$2" "$3" "${PROBE_RUN_ID:-}" "${PROBE_STARTED_AT:-}" <<'PY' || true
+import json, os, sys, datetime
+path, status, code, reason, run_id, started = sys.argv[1:7]
+if status != "RUNNING":
+    try:
+        cur = json.load(open(path))
+        if cur.get("run_id") != run_id or cur.get("status") != "RUNNING":
+            sys.exit(0)          # Ergebnis dieses Laufs liegt schon vor (oder fremder Lauf)
+    except (OSError, ValueError):
+        pass
+rep = {"run_id": run_id, "started_at": started, "status": status,
+       "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+       "result": None if status == "RUNNING" else status, "exit_code": None if status == "RUNNING" else int(code),
+       "reason": reason, "full_install_tested": False}
+tmp = f"{path}.tmp-{os.getpid()}"
+with open(tmp, "w") as f:
+    json.dump(rep, f, indent=2)
+os.replace(tmp, path)
+PY
+}
+
+on_exit() {
+    local rc="$1"
+    if [[ "${MODE:-}" == "probe" && "${LOCK_HELD:-0}" == "1" ]]; then
+        if [[ "${PROBE_LAUNCHED:-0}" == "1" ]]; then
+            probe_status ABORTED "$rc" "Probe-Prozess ohne Ergebnis beendet (rc=$rc)"
+        else
+            probe_status START_ERROR "$rc" "${START_ERROR_REASON:-Startfehler vor dem Probe-Server} (rc=$rc)"
+        fi
+    fi
+    [[ -n "${LOCKP_PID:-}" ]] && { kill "$LOCKP_PID" 2>/dev/null; wait "$LOCKP_PID" 2>/dev/null; }
+    return 0
+}
+
 acquire_lock() {
     coproc LOCKP { exec python3 -u "${APP_DIR:-/app}/instance_lock.py"; }
     local line=""
@@ -36,7 +73,8 @@ acquire_lock() {
             exit 1 ;;
     esac
     # Sperre beim Ende des Startskripts sofort freigeben (nicht erst nach dem Poll-Intervall).
-    trap 'kill "$LOCKP_PID" 2>/dev/null; wait "$LOCKP_PID" 2>/dev/null' EXIT
+    LOCK_HELD=1
+    trap 'on_exit $?' EXIT
     log "Instanz-Sperre gesetzt (id=$INST_ID)."
 }
 
@@ -223,7 +261,9 @@ resolve_files() {
             for c in "${candidates[@]}"; do [[ "$(basename "$c")" != "NX2_from_zip" ]] && only_zipdir=0; done
             if [[ "$only_zipdir" == 1 ]]; then
                 log "Switch-2-Firmware-ZIP: $(basename "${zips[0]}") -> pruefe/entpacke nach $DATA/firmwares/NX2_from_zip"
-                if ! python3 "${APP_DIR:-/app}/extract_fw.py" "${zips[0]}" "$DATA/firmwares/NX2_from_zip"; then
+                if python3 "${APP_DIR:-/app}/extract_fw.py" "${zips[0]}" "$DATA/firmwares/NX2_from_zip"; then
+                    :
+                else
                     # Kein Rueckfall auf einen aelteren NX2_from_zip: das ZIP ist die gewollte Quelle.
                     log "FEHLER: Entpacken/Pruefen des ZIPs fehlgeschlagen -> keine Switch-2-Firmware (kein Rueckfall auf alte Daten)."
                     return 1
@@ -242,7 +282,11 @@ resolve_files() {
     # Vollstaendigkeit jedes gewaehlten Ordners pruefen (alle in den .cnmt referenzierten NCAs,
     # Groesse + SHA-256) - auch fuer FW_DIR und selbst angelegte Ordner.
     if [[ -n "$NX2_DIR" ]]; then
-        if ! python3 "${APP_DIR:-/app}/validate_fw.py" "$NX2_DIR"; then
+        local t0=$SECONDS
+        if python3 "${APP_DIR:-/app}/validate_fw.py" "$NX2_DIR"; then
+            export NX2_VALIDATED="$NX2_DIR"   # preflight muss die SHA-256 dieses Ordners nicht erneut berechnen
+            log "Vollstaendigkeitspruefung: $((SECONDS - t0)) s"
+        else
             log "FEHLER: Switch-2-Firmware in $NX2_DIR ist unvollstaendig oder fehlerhaft."
             NX2_DIR=""
         fi
@@ -345,14 +389,29 @@ case "${MODE}" in
         else
             log "MODE=serve -> LDN-Server starten"
         fi
+        export PROBE_REPORT="$DATA/probe_report.json"
         acquire_lock
+        if [[ "$MODE" == "probe" ]]; then
+            export PROBE_RUN_ID="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+            export PROBE_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            probe_status RUNNING 0 "Lauf gestartet"
+            log "Probe-Lauf $PROBE_RUN_ID gestartet (Report: $PROBE_REPORT)"
+        fi
         cleanup_stale
+        START_ERROR_REASON="Pflichtdateien fehlen, sind mehrdeutig oder unvollstaendig"
         resolve_files || exit 2
         log "Dateien: prod.keys=$PROD_KEYS | NX1=$NX1_FW | NX2=$NX2_DIR"
         SERVE_IFACE="$IFACE"
         if [[ "$SERVE_IFACE" == "auto" ]]; then
+            START_ERROR_REASON="kein passender WLAN-Stick gefunden"
             SERVE_IFACE="$(python3 "$APP" --detect-iface)" || { log "FEHLER: kein passender WLAN-Stick gefunden (MODE=list zeigt Details)."; exit 2; }
             log "Auto-Interface: $SERVE_IFACE"
+        fi
+        # Zustand unmittelbar vor dem AP-Start pruefen (kann sich seit MODE=check geaendert haben).
+        START_ERROR_REASON="WLAN-Interface $SERVE_IFACE belegt oder Zustand unklar"
+        if ! python3 "${APP_DIR:-/app}/iface_state.py" "$SERVE_IFACE"; then
+            log "ABBRUCH: $SERVE_IFACE ist belegt oder sein Zustand ist unklar -> kein AP-Start."
+            exit 5
         fi
         build_args
         ARGS+=(--iface "$SERVE_IFACE" --channel "$CHANNEL" --mode "$LDN_MODE")
@@ -365,6 +424,7 @@ case "${MODE}" in
         if [[ "${NET_ISOLATE:-1}" == "1" ]]; then
             if ! isolate_up "$SERVE_IFACE" ldn_mon ldn-tap || ! isolate_verify; then
                 isolate_down
+                START_ERROR_REASON="Netz-Isolation konnte nicht gesetzt werden"
                 log "ABBRUCH: Netz-Isolation konnte nicht gesetzt werden -> Server startet NICHT (fail-closed)."
                 log "Nur wenn du das Risiko bewusst traegst: NET_ISOLATE=0."
                 exit 3
@@ -374,7 +434,7 @@ case "${MODE}" in
         fi
         # Python als Kindprozess, damit die Regeln nach dem Stop wieder entfernt werden.
         # shellcheck disable=SC2086
-        export PROBE_REPORT="$DATA/probe_report.json"
+        PROBE_LAUNCHED=1
         WATCH_ARGS=("${ARGS[@]}"); [[ "$MODE" == "probe" ]] && WATCH_ARGS+=(--probe)
         python3 -u "$(dirname "$APP")/serve_watch.py" "${WATCH_ARGS[@]}" ${EXTRA_ARGS} &
         CHILD=$!

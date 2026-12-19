@@ -46,7 +46,10 @@ def rec(status: str, name: str, detail: str = "") -> None:
 
 
 def run(*args: str, timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(list(args), capture_output=True, text=True, timeout=timeout, check=False)
+    try:
+        return subprocess.run(list(args), capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(list(args), 127, "", str(exc))
 
 
 def read(p: str | Path) -> str:
@@ -234,18 +237,11 @@ def check_adapter(iface_req: str, channel: int) -> str | None:
                 blocked.append(f"{read(r / 'name')} soft={read(r / 'soft')} hard={read(r / 'hard')}")
     rec("FAIL" if blocked else "PASS", "rfkill", ", ".join(blocked) if blocked else "nicht blockiert")
 
-    devinfo = run("iw", "dev", ad.ifname, "info").stdout
-    m = re.search(r"type (\S+)", devinfo)
-    rec("INFO", "Aktueller Interface-Typ", m.group(1) if m else "?")
-    link = run("iw", "dev", ad.ifname, "link").stdout
-    itype = m.group(1) if m else "?"
-    if "Connected to" in link:
-        IFACE_BUSY.append("mit einem WLAN verbunden")
-    if itype not in ("managed", "?"):
-        IFACE_BUSY.append(f"Typ {itype} (laeuft evtl. ein anderer AP/Server?)")
-    addr = run("ip", "-4", "-o", "addr", "show", "dev", ad.ifname).stdout.strip()
-    if addr and "169.254." not in addr:
-        IFACE_BUSY.append(f"IPv4 {addr.split()[3]} (vom Host verwaltet, z. B. Unraid-Netzwerkeinstellungen)")
+    from iface_state import busy_reasons
+
+    reasons, itype = busy_reasons(ad.ifname, runner=run)
+    rec("INFO", "Aktueller Interface-Typ", itype)
+    IFACE_BUSY.extend(reasons)
     if IFACE_BUSY:
         rec("FAIL", "Interface frei", "; ".join(IFACE_BUSY) + " -> Live-Test wird NICHT ausgefuehrt")
     else:
@@ -307,9 +303,12 @@ def check_files(prod_keys: str, nx1_fw: str, fw_dir: str, required: bool = False
             rec("PASS", "SystemUpdate-Meta", f"0x{sys_meta.title_id:016x} v0x{sys_meta.version:08x} has_exfat={cat.has_exfat}")
         from validate_fw import validate
 
-        res = validate(Path(fw_dir), verify_sha256=True)
+        t1 = time.time()
+        res = validate(Path(fw_dir), verify_sha256=os.environ.get("NX2_VALIDATED") != fw_dir)
         if res.ok:
-            rec("PASS", "Firmware-Vollstaendigkeit", f"{res.content_present}/{res.content_refs} referenzierte Content-NCAs vorhanden, Groesse + SHA-256 passend, jede .cnmt mit .cnmt.nca")
+            how = ("SHA-256 bereits in diesem Lauf vom Startskript geprueft" if os.environ.get("NX2_VALIDATED") == fw_dir
+                   else "Groesse + SHA-256 passend")
+            rec("PASS", "Firmware-Vollstaendigkeit", f"{res.content_present}/{res.content_refs} referenzierte Content-NCAs vorhanden, {how}, jede .cnmt mit .cnmt.nca ({time.time() - t1:.1f}s)")
         else:
             rec("FAIL", "Firmware-Vollstaendigkeit", f"{len(res.errors)} Fehler, z. B.: " + " | ".join(res.errors[:3]))
         for w in res.warnings:
