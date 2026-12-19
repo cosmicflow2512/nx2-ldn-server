@@ -55,7 +55,7 @@ A Switch 1 firmware zip is read directly; no extraction needed.
    **Interface free?** (`app/iface_state.py`, fail-safe) is accepted only if all three hold:
    - `iw dev … info` succeeds and reports exactly `type managed`
    - `iw dev … link` reports `Not connected`
-   - no address of its own is a host address: every IPv4 outside 169.254/16 and every IPv6 that is not `fe80::/10` counts. The addresses come from `ip -j addr` (structured JSON). An empty list is fine; unreadable output counts as "unclear".
+   - no address of its own is a host address: every IPv4 outside 169.254/16 and every IPv6 that is not `fe80::/10` counts. The addresses come from `ip -j addr` (structured JSON). An empty list is fine. Unreadable output, a top level that is not a list, or an interface entry without an `addr_info` list counts as "unclear".
 
    A failed command or unreadable output counts as "unclear". The result is a FAIL, and the live test is skipped. `probe` and `serve` run the same check **immediately before the AP starts**; if it fails, they exit with code 5.
 3. **Ports:** TCP 55555/55556 are free.
@@ -85,8 +85,10 @@ Not allowed in `EXTRA_ARGS`:
 - unknown options
 
 Any of these gives exit code 2 **before** the AP starts. The guard also checks that the effective final argument list matches the checked values.
-Allowed are, for example, `--manual`, `--nickname`, `--sniff-diag`, `--version`.
-`EXTRA_ARGS` is split on whitespace only, with no glob expansion.
+Allowed are, for example, `--nickname`, `--sniff-diag`, `--version`.
+**`--manual` is not allowed**: the container has no interactive input (Unraid starts it without a TTY), so the upstream `input()` would end immediately with EOF.
+`EXTRA_ARGS` is split **exactly once** by the startup script: all lines, on whitespace only, with no glob expansion. The guard checks that same array, and the server receives it.
+In `MODE=selftest`, `EXTRA_ARGS` is not allowed at all (exit 2). A self-test counts as passed only with exit code 0 **and** a `[PASS] … self-test` line.
 
 ### Limitation: upstream self-test
 
@@ -152,6 +154,7 @@ It stops before the first real firmware file or at `UpdateProgress`. Before star
 | `PROBE_SESSION_ERROR` | 13 | Protocol or session error. |
 | `PROBE_REPORT_ERROR` | 14 | The report could not be written: either `RUNNING` already fails, in which case the probe does not start at all, or the final result fails, in which case the result is only in the log. A status of `ABORTED` with exit code 0 cannot occur; it becomes 14. |
 
+Signals: if the probe/server process is killed by signal N, the container exits with 128+N (e.g. SIGKILL → 137), and the report says `ABORTED` with the same code.
 Other exit codes: 1 general, 2 configuration (files/stick/conflicting `EXTRA_ARGS`), 3 firewall, 4 another instance is running, 5 Wi-Fi interface busy or state unclear.
 Leftover `probe_report.json.tmp-*` files from interrupted writes are removed at the next start, while the lock is held.
 The report `/data/probe_report.json` is written **atomically** (temp file plus `rename`) and belongs to exactly one run: `run_id`, `started_at`, `status`.

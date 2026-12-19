@@ -6,8 +6,10 @@ APP="${APP_DIR:-/app}/nx2_ldn_server.py"
 
 log() { echo "[entrypoint] $*"; }
 
-# EXTRA_ARGS als Array: nur Whitespace-Trennung, keine Glob-Expansion (identisch zu args_guard.py).
-read -r -a EXTRA_ARR <<<"${EXTRA_ARGS:-}"
+# EXTRA_ARGS genau EINMAL zerlegen (alle Zeilen, nur Whitespace, keine Glob-Expansion).
+# Dieses Array wird geprueft (args_guard.py) UND an den Server uebergeben.
+EXTRA_ARR=()
+read -r -d '' -a EXTRA_ARR <<<"${EXTRA_ARGS:-}" || true
 
 # ---------------------------------------------------------------------------
 # Netz-Isolation (NET_ISOLATE=1, Standard): Die Switch 2 darf ueber den Stick
@@ -379,8 +381,13 @@ case "${MODE}" in
             rc=1
         elif [[ "$rc" -eq 0 ]]; then
             log "Vorab-Test OK -> zusaetzlich Upstream-Selftest (Keys, Katalog, LDN-Krypto, LCS+nim E2E lokal)"
-            python3 "$APP" --self-test --prod-keys "$PROD_KEYS" --nx1-fw "$NX1_FW" --fw-dir "$NX2_DIR" --no-log-file
-            src=$?
+            SELF_LOG="$(mktemp)"
+            python3 "$APP" --self-test --prod-keys "$PROD_KEYS" --nx1-fw "$NX1_FW" --fw-dir "$NX2_DIR" --no-log-file 2>&1 | tee "$SELF_LOG"
+            src=${PIPESTATUS[0]}
+            if [[ "$src" -eq 0 ]] && ! grep -qE '\[PASS\].*self-test' "$SELF_LOG"; then
+                log "FEHLER: Selftest ohne PASS-Zeile -> nicht als bestanden gewertet."; src=1
+            fi
+            rm -f "$SELF_LOG"
             if [[ "$src" -eq 0 ]]; then selftest_ok=1; log "Upstream-Selftest PASS"; rep "[PASS] Upstream-Selftest"
             else rc="$src"; log "Upstream-Selftest FAIL (rc=$src)"; rep "[FAIL] Upstream-Selftest rc=$src"; fi
         fi
@@ -404,9 +411,22 @@ case "${MODE}" in
         ;;
     selftest)
         log "MODE=selftest -> Offline-Test: Keys, Switch-1-Firmware, Switch-2-Firmware (SHA-256), LDN-Krypto. Kein WLAN noetig."
+        if [[ "${#EXTRA_ARR[@]}" -gt 0 ]]; then
+            log "ABBRUCH: EXTRA_ARGS sind in MODE=selftest nicht erlaubt (der Selftest muss unveraendert laufen): ${EXTRA_ARR[*]}"
+            exit 2
+        fi
         resolve_files || exit 2
         build_args
-        exec python3 "$APP" --self-test "${ARGS[@]}" "${EXTRA_ARR[@]}"
+        SELF_LOG="$(mktemp)"
+        python3 "$APP" --self-test "${ARGS[@]}" 2>&1 | tee "$SELF_LOG"
+        rc=${PIPESTATUS[0]}
+        if [[ "$rc" -eq 0 ]] && ! grep -qE '\[PASS\].*self-test' "$SELF_LOG"; then
+            log "FEHLER: Selftest meldete Erfolg, aber keine PASS-Zeile -> nicht als bestanden gewertet."
+            rc=1
+        fi
+        rm -f "$SELF_LOG"
+        log "Selftest rc=$rc"
+        exit "$rc"
         ;;
     serve|probe)
         if [[ "$MODE" == "probe" ]]; then
@@ -458,7 +478,7 @@ case "${MODE}" in
         EXP=(iface="$SERVE_IFACE" fw_dir="$NX2_DIR" prod_keys="$PROD_KEYS" nx1_fw="$NX1_FW" channel="$CHANNEL" mode="$LDN_MODE")
         [[ -n "$CARRIER_TID" ]] && EXP+=(carrier_tid="$CARRIER_TID")
         [[ -n "$CARRIER_VER" ]] && EXP+=(carrier_ver="$CARRIER_VER")
-        if ! EXTRA_ARGS="$EXTRA_ARGS" python3 "${APP_DIR:-/app}/args_guard.py" --expect "${EXP[@]}" -- "${ARGS[@]}"; then
+        if ! python3 "${APP_DIR:-/app}/args_guard.py" --extra-count "${#EXTRA_ARR[@]}" "${EXP[@]}" -- "${ARGS[@]}" "${EXTRA_ARR[@]}"; then
             log "ABBRUCH: Konfiguration widerspruechlich -> kein AP-Start."
             exit 2
         fi

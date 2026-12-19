@@ -15,9 +15,10 @@ search is not enough. This guard uses the REAL upstream parser:
    what the entrypoint checked (iface, fw_dir, prod_keys, nx1_fw, channel,
    mode, carrier, ...).
 
-Usage: args_guard.py --expect key=value ... -- <entrypoint argv ...>
-EXTRA_ARGS is read from the environment and split on whitespace exactly like the
-entrypoint's unquoted expansion; the final argv is <entrypoint argv> + EXTRA_ARGS.
+Usage: args_guard.py --extra-count N [--expect key=value ...] -- <final argv ...>
+The final argv is exactly the list the server will get (entrypoint args + EXTRA_ARGS,
+split ONCE by the entrypoint); its last N tokens are the EXTRA_ARGS part.
+With --extra-count N and no --expect: only step 1 (used by MODE=selftest: N must be 0).
 Exit 0 = consistent, 2 = configuration error (reason on stdout).
 """
 from __future__ import annotations
@@ -36,6 +37,7 @@ MANAGED = {
     "dry_run": "DRY_RUN", "verbose": "VERBOSE", "log_file": "(fest: /data/nx2_ldn_server.log)",
     "no_log_file": "(nicht erlaubt)", "no_hash_verify": "(nicht erlaubt: Integritaetspruefung)",
     "list_ifaces": "MODE=list", "detect_iface": "(intern)", "self_test": "MODE=selftest",
+    "manual": "(nicht moeglich: der Container hat keine interaktive Eingabe, input() endet sofort mit EOF)",
 }
 _SENTINEL = object()
 
@@ -56,10 +58,6 @@ def _capture_parser():
     finally:
         argparse.ArgumentParser.parse_args = orig
     return captured["p"], nx2_ldn_server.parse_args
-
-
-class _NoExit(argparse.ArgumentParser):
-    pass
 
 
 def check(expect: dict[str, str], final_argv: list[str], extra: list[str]) -> list[str]:
@@ -100,17 +98,17 @@ def check(expect: dict[str, str], final_argv: list[str], extra: list[str]) -> li
 
 
 def main() -> int:
-    import os
-
     argv = sys.argv[1:]
     try:
         sep = argv.index("--")
-    except ValueError:
+        head = argv[:sep]
+        n = int(head[head.index("--extra-count") + 1])
+    except (ValueError, IndexError):
         print(__doc__)
         return 2
-    expect = dict(kv.split("=", 1) for kv in argv[:sep] if kv != "--expect")
-    extra = os.environ.get("EXTRA_ARGS", "").split()
-    final_argv = argv[sep + 1:] + extra
+    expect = dict(kv.split("=", 1) for kv in head if "=" in kv)
+    final_argv = argv[sep + 1:]
+    extra = final_argv[len(final_argv) - n:] if n else []
     errs = check(expect, final_argv, extra)
     for e in errs:
         print(f"[args] FEHLER: {e}")

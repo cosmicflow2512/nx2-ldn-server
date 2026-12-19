@@ -94,8 +94,7 @@ def write_report(catalog=None) -> bool:
         LOG.warning("PROBE: Report geschrieben: %s", path)
         return True
     except OSError as exc:
-        LOG.error("PROBE: Report NICHT geschrieben (%s): %s -> Ergebnis PROBE_REPORT_ERROR (Exit 14). "
-                  "Eigentliches Probe-Ergebnis war: %s", path, exc, STATE["result"])
+        LOG.error("PROBE: Report NICHT geschrieben (%s): %s", path, exc)
         try:
             tmp.unlink(missing_ok=True)
         except (OSError, UnboundLocalError):
@@ -106,13 +105,23 @@ def write_report(catalog=None) -> bool:
 
 
 def _result(kind: str, reason: str, lines: list[str], catalog=None) -> None:
+    """Erst Report schreiben, dann das ENDGUELTIGE Ergebnis ausgeben (fachlich vs. technisch getrennt)."""
     if _done.is_set():
         return
     STATE.update(result=kind, code=CODES[kind], reason=reason)
-    LOG.warning("PROBE-ERGEBNIS: %s (Exit-Code %d)", kind, CODES[kind])
     for line in lines:
-        LOG.warning("PROBE-ERGEBNIS: %s", line)
-    write_report(catalog)
+        LOG.info("PROBE-DETAIL: %s", line)
+    ok = write_report(catalog)
+    if ok:
+        LOG.warning("PROBE-ERGEBNIS: %s (Exit-Code %d)", kind, CODES[kind])
+        for line in lines:
+            LOG.warning("PROBE-ERGEBNIS: %s", line)
+    else:
+        LOG.warning("PROBE-ERGEBNIS: Technischer Status: PROBE_REPORT_ERROR (Exit-Code %d)", CODES["PROBE_REPORT_ERROR"])
+        LOG.warning("PROBE-ERGEBNIS: Urspruengliches Pruefergebnis: %s", kind)
+        for line in lines:
+            LOG.warning("PROBE-ERGEBNIS:   %s", line)
+        LOG.warning("PROBE-ERGEBNIS: Der Ergebnisbericht konnte nicht gespeichert werden. Das Pruefergebnis steht nur in diesem Log.")
     _done.set()
     threading.Timer(2.0, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
 

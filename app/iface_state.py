@@ -38,9 +38,15 @@ def _addr_reasons(out: str) -> list[str]:
         return ["'ip -j addr' lieferte keine Ausgabe -> Zustand unbekannt"]
     try:
         data = json.loads(out)
-        infos = [ai for link in data for ai in link.get("addr_info", [])]
-    except (ValueError, TypeError, AttributeError) as exc:
+    except ValueError as exc:
         return [f"Adressausgabe nicht auswertbar ({exc.__class__.__name__}) -> Zustand unbekannt"]
+    if not isinstance(data, list):
+        return ["Adressausgabe: oberste Ebene ist keine Liste -> Zustand unbekannt"]
+    infos = []
+    for link in data:
+        if not isinstance(link, dict) or not isinstance(link.get("addr_info"), list):
+            return [f"Adressausgabe: Interface-Eintrag ohne gueltige addr_info-Liste {link!r} -> Zustand unbekannt"]
+        infos.extend(link["addr_info"])
     reasons = []
     for ai in infos:
         local = ai.get("local") if isinstance(ai, dict) else None

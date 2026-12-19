@@ -78,7 +78,8 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if "--self-test" in argv:
         rc = int(os.environ.get("STUB_SELFTEST_RC", "0"))
-        print("[PASS] stub self-test" if rc == 0 else "[FAIL] stub self-test", flush=True)
+        if os.environ.get("STUB_SELFTEST_SILENT") != "1":
+            print("[PASS] stub self-test" if rc == 0 else "[FAIL] stub self-test", flush=True)
         return rc
     if "--detect-iface" in argv:
         print("wlan0")
@@ -86,7 +87,10 @@ def main(argv: list[str] | None = None) -> int:
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
+    print("stub argv: " + " ".join(argv), flush=True)
     print("LDN AP LIVE! (stub)", flush=True)
+    if os.environ.get("STUB_SELF_KILL") == "1":
+        os.kill(os.getpid(), signal.SIGKILL)
     scen = os.environ.get("PROBE_SCENARIO")
     if scen:
         fw = argv[argv.index("--fw-dir") + 1]

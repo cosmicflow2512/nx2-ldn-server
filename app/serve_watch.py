@@ -168,6 +168,8 @@ def main() -> int:
         banner(msg)
 
     rc = child.wait()
+    if rc < 0:                      # Popen: -N = durch Signal N beendet -> Shell-Konvention 128+N
+        rc = 128 - rc
     if probe:
         banner(["ERGEBNIS PRUEFMODUS:"] + (results or ["Keine Aussage: keine Sitzung mit der Switch 2 (Popup nicht bestaetigt?)."])
                + [f"Exit-Code: {rc}"])

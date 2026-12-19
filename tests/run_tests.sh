@@ -159,15 +159,21 @@ check "ip addr fehlgeschlagen -> unklar" '[[ $(ifs "{$FREEI,\"addr\":(1,\"\")}")
 check "ip addr erfolgreich, aber unlesbare Ausgabe -> unklar" '[[ $(ifs "{$FREEI,\"addr\":(0,\"3: wlan0    inet \")}") -ge 1 ]]'
 NOADDR=$(printf '(0,%s)' "$(python3 -c 'import json;print(repr(json.dumps([{"ifname":"wlan0","addr_info":[{"family":"inet"}]}])))')")
 check "ip addr erfolgreich, Eintrag ohne Adresse -> unklar" '[[ $(ifs "{$FREEI,\"addr\":$NOADDR}") -ge 1 ]]'
+check "ip -j: oberste Ebene {} -> unklar" '[[ $(ifs "{$FREEI,\"addr\":(0,\"{}\")}") -ge 1 ]]'
+check "ip -j: [{}] ohne addr_info -> unklar" '[[ $(ifs "{$FREEI,\"addr\":(0,\"[{}]\")}") -ge 1 ]]'
+check "ip -j: [{\"addr_info\":[]}] -> frei" '[[ $(ifs "{$FREEI,\"addr\":$(J)}") == 0 ]]'
 check "169.254.x + 192.168.x gleichzeitig -> belegt" '[[ $(ifs "{$FREEI,\"addr\":$(J 169.254.1.1 192.168.3.4)}") -ge 1 ]]'
 check "globale IPv6 -> belegt" '[[ $(ifs "{$FREEI,\"addr\":$(J 2001:db8::5)}") -ge 1 ]]'
 
 # ---------------------------------------------------------------- args_guard.py
 echo "== args_guard.py (verwaltete Optionen in EXTRA_ARGS)"
-ag() { EXTRA_ARGS="$1" python3 "$STUB/args_guard.py" --expect iface=wlan0 fw_dir=/d/fw channel=1 mode=ap -- \
-       --prod-keys /k --nx1-fw /n --log-file /l --fw-dir /d/fw --iface wlan0 --channel 1 --mode ap >/dev/null 2>&1; echo $?; }
+ag() { local -a ex; read -r -d '' -a ex <<<"$1"
+       python3 "$STUB/args_guard.py" --extra-count "${#ex[@]}" iface=wlan0 fw_dir=/d/fw channel=1 mode=ap -- \
+       --prod-keys /k --nx1-fw /n --log-file /l --fw-dir /d/fw --iface wlan0 --channel 1 --mode ap "${ex[@]}" >/dev/null 2>&1; echo $?; }
 check "EXTRA_ARGS leer -> ok" '[[ $(ag "") == 0 ]]'
-check "harmlose Option (--manual) -> ok" '[[ $(ag "--manual") == 0 ]]'
+check "harmlose Option (--nickname X) -> ok" '[[ $(ag "--nickname X") == 0 ]]'
+check "--manual -> abgelehnt (keine interaktive Eingabe im Container)" '[[ $(ag "--manual") == 2 ]]'
+check "mehrzeilig: zweite Zeile mit --iface wird erkannt" '[[ $(ag $'"'"'--nickname Test\n--iface wlan9'"'"') == 2 ]]'
 for x in "--iface wlan1" "--if wlan1" "--iface=wlan1" "--iface wlan0" "--fw-dir /x" "--fw /x" "--chan 6" "--prod-keys /y" "--no-hash-verify" "--self-test" "--bogus"; do
     check "EXTRA_ARGS '$x' -> Konfigurationsfehler" '[[ $(ag "$x") == 2 ]]'
 done
@@ -346,8 +352,27 @@ envx "$D" "--if wlan9" serve; rc=$?
 check "serve mit widerspruechlichem Interface in EXTRA_ARGS -> Exit 2 vor AP-Start" '[[ $rc -eq 2 ]] && grep -q "Konfiguration widerspruechlich" "$T/ep.log" && ! grep -q "LDN AP LIVE" "$T/ep.log"'
 envx "$D" "--iface=wlan9" probe; rc=$?
 check "probe mit --iface=... in EXTRA_ARGS -> Exit 2, Report START_ERROR" '[[ $rc -eq 2 ]] && python3 -c "import json;d=json.load(open(\"$D/probe_report.json\"));assert d[\"status\"]==\"START_ERROR\" and \"EXTRA_ARGS\" in d[\"reason\"]"'
-envx "$D" "--manual" probe; rc=$?
+envx "$D" "--nickname Test" probe; rc=$?
 check "probe mit harmloser EXTRA_ARGS-Option laeuft normal (Exit 0)" '[[ $rc -eq 0 ]]'
+envx "$D" $'--nickname Test\n--sniff-diag' probe; rc=$?
+check "mehrzeilige EXTRA_ARGS: Server erhaelt ALLE geprueften Tokens" '[[ $rc -eq 0 ]] && grep -q "stub argv:.*--nickname Test.*--sniff-diag" "$T/ep.log"'
+envx "$D" "--manual" serve; rc=$?
+check "serve mit --manual -> Exit 2 vor AP-Start" '[[ $rc -eq 2 ]] && ! grep -q "LDN AP LIVE" "$T/ep.log"'
+STUB_SELF_KILL=1 envx "$D" "" probe; rc=$?
+check "SIGKILL des Probe-Prozesses ueber vollen Prozessbaum -> Container-Exit 137" '[[ $rc -eq 137 ]]'
+check "  Report: ABORTED mit 137 (nicht 247)" 'python3 -c "import json;d=json.load(open(\"$D/probe_report.json\"));assert d[\"status\"]==\"ABORTED\" and d[\"exit_code\"]==137"'
+mkdir -p "$T/repdir/probe_report.json"
+out=$(cd "$T" && PROBE_SCENARIO="[$SU,$SUB,[\"progress\",1]]" PROBE_REPORT="$T/repdir/probe_report.json" STUB_RX="$T/rx" \
+      python3 "$STUB/serve_watch.py" --probe --fw-dir "$D/firmwares/A" 2>&1); rc=$?
+blk=$(sed -n '/ERGEBNIS PRUEFMODUS/,$p' <<<"$out")
+check "Report-Fehler: Exit 14, Abschlussblock nennt PROBE_REPORT_ERROR + urspruengliches Ergebnis" '[[ $rc -eq 14 ]] && grep -q "Technischer Status: PROBE_REPORT_ERROR" <<<"$blk" && grep -q "Urspruengliches Pruefergebnis: PROBE_OK" <<<"$blk" && ! grep -q "PROBE_OK (Exit-Code 0)" <<<"$blk"'
+envs_st() { env DATA_DIR="$1" APP_DIR="$STUB" MODE=selftest EXTRA_ARGS="$2" FW_DIR="" STUB_SELFTEST_SILENT="${3:-0}" bash "$ROOT/entrypoint.sh" > "$T/st.log" 2>&1; }
+envs_st "$D" "--help"; rc=$?
+check "MODE=selftest mit EXTRA_ARGS (--help) -> Exit 2, kein Scheinerfolg" '[[ $rc -eq 2 ]]'
+envs_st "$D" "" 1; rc=$?
+check "MODE=selftest ohne PASS-Zeile -> nicht bestanden (rc!=0)" '[[ $rc -ne 0 ]]'
+envs_st "$D" ""; rc=$?
+check "MODE=selftest regulaer -> rc=0" '[[ $rc -eq 0 ]] && grep -q "\[PASS\]" "$T/st.log"'
 
 # ---------------------------------------------------------------- instance lock
 echo "== Instanz-Sperre"
