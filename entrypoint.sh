@@ -272,11 +272,38 @@ case "${MODE}" in
         log "Server beendet (rc=$rc)."
         exit "$rc"
         ;;
+    probe)
+        log "MODE=probe -> Switch 2 auslesen (Variation, Firmware, exFAT). KEIN Update: Verbindung endet direkt nach dem Beitritt, kein nim-Server auf 55556."
+        resolve_files || true
+        [[ -n "$PROD_KEYS" && -n "$NX1_FW" ]] || { log "FEHLT: prod.keys und Switch-1-Firmware werden fuer die LDN-Schluessel gebraucht."; exit 2; }
+        SERVE_IFACE="$IFACE"
+        if [[ "$SERVE_IFACE" == "auto" ]]; then
+            SERVE_IFACE="$(python3 "$APP" --detect-iface)" || { log "FEHLER: kein passender WLAN-Stick gefunden (MODE=list zeigt Details)."; exit 2; }
+            log "Auto-Interface: $SERVE_IFACE"
+        fi
+        PARGS=(--iface "$SERVE_IFACE" --channel "$CHANNEL" --mode "$LDN_MODE" --prod-keys "$PROD_KEYS" --nx1-fw "$NX1_FW" --report "$DATA/probe_report.txt")
+        [[ -n "$CARRIER_TID" ]] && PARGS+=(--carrier-tid "$CARRIER_TID")
+        [[ -n "$CARRIER_VER" ]] && PARGS+=(--carrier-ver "$CARRIER_VER")
+        [[ "$VERBOSE" == "1" ]] && PARGS+=(-v)
+        if [[ "${NET_ISOLATE:-1}" == "1" ]]; then
+            if ! isolate_up "$SERVE_IFACE" ldn_mon ldn-tap || ! isolate_verify; then
+                isolate_down; log "ABBRUCH: Netz-Isolation konnte nicht gesetzt werden (fail-closed)."; exit 3
+            fi
+        fi
+        python3 -u "${APP_DIR:-/app}/var_probe.py" "${PARGS[@]}" &
+        CHILD=$!
+        trap 'kill -TERM "$CHILD" 2>/dev/null' TERM INT
+        wait "$CHILD"; rc=$?
+        while kill -0 "$CHILD" 2>/dev/null; do wait "$CHILD"; rc=$?; done
+        isolate_down
+        [[ "$rc" -eq 0 ]] && log "Probe fertig -> $DATA/probe_report.txt" || log "Probe ohne Ergebnis (rc=$rc)."
+        exit "$rc"
+        ;;
     shell)
         exec bash
         ;;
     *)
-        log "Unbekannter MODE='${MODE}'. Erlaubt: check | list | selftest | serve | shell"
+        log "Unbekannter MODE='${MODE}'. Erlaubt: check | probe | list | selftest | serve | shell"
         exit 1
         ;;
 esac

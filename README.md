@@ -38,6 +38,7 @@ A Switch 1 firmware zip is read directly; no extraction needed.
 |------------|--------------------------------------------------------------------------------------------------|-------------------|
 | `check`    | **Default.** Full pre-flight check, see below. Writes `/data/preflight_report.txt`              | no                |
 | `serve`    | Starts the LDN server (`PCUpdater`)                                                              | yes               |
+| `probe`    | Reads the Switch 2's variation, firmware and exFAT status when it joins, **no update**. Writes `/data/probe_report.txt` | yes, join only |
 | `list`     | Lists Wi-Fi adapters only                                                                        | no                |
 | `selftest` | Runs only the upstream offline self-test (keys, catalog, crypto, LCS+nim E2E on localhost)       | no                |
 | `shell`    | Opens a bash shell for debugging                                                                 | no                |
@@ -52,6 +53,22 @@ A Switch 1 firmware zip is read directly; no extraction needed.
 6. If everything passes and all files are present, the upstream `--self-test` runs as well.
 
 The container exits with exit code 0 only when nothing ended in FAIL.
+
+### `MODE=probe`: read the variation without updating
+
+When the Switch 2 joins the group, it sends its own `NsSystemDeliveryInfo` along with the JOIN.
+That structure holds its variation, update group, region, firmware version and `has_exfat`.
+`MODE=probe` (`app/var_probe.py`, part of this container, not upstream) starts the same LDN AP and lobby as `serve`, logs these fields, and closes the connection **before** the host sends START_COMM (0x0A) or the SystemUpdate trigger (0x10).
+On top of that, no nim server runs on TCP 55556, and the host's own DeliveryInfo is 256 zero bytes with no valid signature.
+Only `prod.keys` and the Switch 1 firmware are needed (for the LDN keys); the Switch 2 firmware is not.
+
+On the Switch 2, join `PCUpdater` exactly as for an update. Afterwards it will most likely show a connection error. That is expected.
+
+How to read the result (GBAtemp thread, community reports):
+
+- `variation 11`: the publicly available Variation 11 package fits.
+- `variation 12`: according to the author, consoles that installed text-to-speech for Italian, Spanish (EU), Korean, Dutch, Russian, French (Canada) or Portuguese (BR) during first setup need a Variation 12 package.
+  Two consoles reported variation 12 with text-to-speech never enabled, and the Variation 11 package still worked on both.
 
 ## Offline: network isolation (`NET_ISOLATE=1`, default)
 
